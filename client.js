@@ -26,6 +26,7 @@ window.__ModuleLoader__.load({
     const DICT = {
       zh: {
         nav: '智能体',
+        navRooms: '讨论室',
         title: '智能体',
         subtitle: '每个智能体一段可继承的记忆；知识库由所有智能体共享。',
         agents: '智能体列表',
@@ -126,6 +127,9 @@ window.__ModuleLoader__.load({
         roomYesterday: '昨天',
         roomSenderAgent: '智能体',
         roomSenderOther: '其他',
+        roomLead: '负责人',
+        roomNew: '新建讨论室',
+        roomPick: '从左侧选择一个讨论室，或新建一个。',
         roomPlaceholder: '以你的身份说一句…',
         deleteRoom: '删除讨论室',
         send: '发送',
@@ -340,6 +344,7 @@ window.__ModuleLoader__.load({
       },
       en: {
         nav: 'Agents',
+        navRooms: 'Rooms',
         title: 'Agents',
         subtitle: 'One inheritable memory per agent; one knowledge base shared by all of them.',
         agents: 'Agents',
@@ -440,6 +445,9 @@ window.__ModuleLoader__.load({
         roomYesterday: 'Yesterday',
         roomSenderAgent: 'agent',
         roomSenderOther: 'other',
+        roomLead: 'Lead',
+        roomNew: 'New room',
+        roomPick: 'Pick a room on the left, or create one.',
         roomPlaceholder: 'Say something as yourself…',
         deleteRoom: 'Delete room',
         send: 'Send',
@@ -666,6 +674,8 @@ window.__ModuleLoader__.load({
 .am-vault-row{display:flex;align-items:center;gap:6px;width:100%}
 .am-vault-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .am-vault-meta{font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
+.am-room-new{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;margin-top:6px;padding:9px 10px;border-radius:10px;border:1px dashed color-mix(in srgb,var(--dsw-alias-state-business-primary) 35%,var(--dsw-alias-border-l1));background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;font-weight:600;cursor:pointer;transition:border-color .14s ease,background .14s ease,color .14s ease}
+.am-room-new:hover{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 55%,var(--dsw-alias-border-l1));background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 7%,transparent);color:var(--dsw-alias-label-primary)}
 .am-badge{flex:none;font-size:10px;font-weight:650;padding:1px 7px;border-radius:999px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-success-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent);color:var(--dsw-alias-state-success-primary)}
 .am-side-foot{padding:10px 14px 14px;border-top:1px solid var(--dsw-alias-border-l1);display:flex;flex-direction:column;gap:4px}
 .am-side-label{font-size:11px;color:var(--dsw-alias-label-tertiary)}
@@ -833,6 +843,7 @@ window.__ModuleLoader__.load({
 .am-member-avatar{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex:none;border-radius:50%;background:color-mix(in srgb,var(--dsw-alias-label-tertiary) 14%,transparent);color:var(--dsw-alias-label-secondary);font-size:10px;font-weight:700;line-height:1}
 .am-member-name{max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .am-member-mark{font-size:10px;line-height:1;opacity:.7}
+.am-room-lead{display:inline-flex;align-items:center;flex:none;padding:0 5px;border-radius:4px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-business-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 12%,transparent);color:var(--dsw-alias-state-business-primary);font-size:9.5px;line-height:14px;font-weight:700;letter-spacing:.02em}
 .am-member.is-in{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent);color:var(--dsw-alias-state-success-primary)}
 .am-member.is-in .am-member-avatar{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 22%,transparent);color:var(--dsw-alias-state-success-primary)}
 .am-member.is-in .am-member-mark{opacity:1}
@@ -1063,6 +1074,16 @@ window.__ModuleLoader__.load({
       return true
     }
 
+    /** Lead of the active team project bound to a room, or '' when the room is
+        not part of a team. Project data already carries the lead, so the badge
+        needs no extra storage and disappears with the project. */
+    function roomLeadOf(projects, roomId) {
+      if (!roomId) return ''
+      const list = Array.isArray(projects) ? projects : []
+      const project = list.find(item => item.status === 'active' && item.roomId === roomId)
+      return typeof project?.lead === 'string' ? project.lead : ''
+    }
+
     /** First visible character of a name, for the little avatar circles. */
     function initialOf(name) {
       return Array.from(String(name ?? '').trim())[0] ?? '?'
@@ -1119,6 +1140,11 @@ window.__ModuleLoader__.load({
     function Panel(props) {
       const t = useLocale(props)
       const locale = typeof props.getLocale === 'function' ? props.getLocale() : ''
+      // The sidebar has two entries: the agent panel (default) and a rooms-only
+      // panel that opens straight into the room list. The host renders the same
+      // component under a different main-slot key, so `mode` only changes the
+      // initial view and hides the agents/rooms switch.
+      const roomEntry = props.mode === 'rooms'
       const [data, setData] = useState(null)
       const [failure, setFailure] = useState('')
       const [busy, setBusy] = useState('')
@@ -1135,7 +1161,7 @@ window.__ModuleLoader__.load({
       const [draftDesc, setDraftDesc] = useState('')
       const [dirDraft, setDirDraft] = useState('')
       const [kbVersion, setKbVersion] = useState(0)
-      const [view, setView] = useState('agents')
+      const [view, setView] = useState(roomEntry ? 'rooms' : 'agents')
       const [rooms, setRooms] = useState([])
       const [roomId, setRoomId] = useState('')
       const [roomData, setRoomData] = useState(null)
@@ -1345,7 +1371,11 @@ window.__ModuleLoader__.load({
             if (!live) return
             const list = payload.value?.rooms ?? []
             setRooms(list)
-            setRoomId(current => (current !== '' && list.some(item => item.id === current) ? current : list[0]?.id ?? ''))
+            // The rooms-only entry starts on the list and waits for a click;
+            // the agent panel keeps opening its first room when switching tabs.
+            setRoomId(current =>
+              current !== '' && list.some(item => item.id === current) ? current : roomEntry ? '' : list[0]?.id ?? '',
+            )
           })
           .catch(error => {
             if (live) setFailure(String(error?.message ?? error))
@@ -2111,30 +2141,34 @@ window.__ModuleLoader__.load({
         'div',
         { className: 'am-side-head' },
         h('span', { className: 'am-side-title' }, view === 'rooms' ? t('rooms') : t('agents')),
-        h(
-          'button',
-          {
-            className: 'am-btn am-btn-sm',
-            onClick: () => (view === 'rooms' ? setRoomCreating(value => !value) : setCreating(value => !value)),
-          },
-          `+ ${t('create')}`,
-        ),
+        roomEntry
+          ? null
+          : h(
+              'button',
+              {
+                className: 'am-btn am-btn-sm',
+                onClick: () => (view === 'rooms' ? setRoomCreating(value => !value) : setCreating(value => !value)),
+              },
+              `+ ${t('create')}`,
+            ),
       )
 
-      const viewTabs = h(
-        'div',
-        { className: 'am-view-tabs' },
-        h(
-          'button',
-          { className: `am-view-tab${view === 'agents' ? ' is-active' : ''}`, onClick: () => setView('agents') },
-          t('agents'),
-        ),
-        h(
-          'button',
-          { className: `am-view-tab${view === 'rooms' ? ' is-active' : ''}`, onClick: () => setView('rooms') },
-          t('rooms'),
-        ),
-      )
+      const viewTabs = roomEntry
+        ? null
+        : h(
+            'div',
+            { className: 'am-view-tabs' },
+            h(
+              'button',
+              { className: `am-view-tab${view === 'agents' ? ' is-active' : ''}`, onClick: () => setView('agents') },
+              t('agents'),
+            ),
+            h(
+              'button',
+              { className: `am-view-tab${view === 'rooms' ? ' is-active' : ''}`, onClick: () => setView('rooms') },
+              t('rooms'),
+            ),
+          )
 
       const createCard =
         view === 'rooms'
@@ -2309,24 +2343,37 @@ window.__ModuleLoader__.load({
         'div',
         { className: 'am-vaults' },
         view === 'rooms'
-          ? rooms.length === 0
-            ? h('p', { className: 'am-note-dim', style: { padding: '8px 10px' } }, t('roomsEmpty'))
-            : rooms.map(room =>
-                h(
-                  'button',
-                  {
-                    key: room.id,
-                    className: `am-vault${room.id === roomId ? ' is-active' : ''}`,
-                    onClick: () => openRoom(room.id),
-                  },
-                  h('span', { className: 'am-vault-row' }, h('span', { className: 'am-vault-name' }, room.name)),
-                  h(
-                    'span',
-                    { className: 'am-vault-meta' },
-                    `${room.members.length} ${t('membersUnit')} · ${room.count} ${t('messagesUnit')}`,
+          ? [
+              rooms.length === 0
+                ? h('p', { key: 'rooms-empty', className: 'am-note-dim', style: { padding: '8px 10px' } }, t('roomsEmpty'))
+                : rooms.map(room =>
+                    h(
+                      'button',
+                      {
+                        key: room.id,
+                        className: `am-vault${room.id === roomId ? ' is-active' : ''}`,
+                        onClick: () => openRoom(room.id),
+                      },
+                      h('span', { className: 'am-vault-row' }, h('span', { className: 'am-vault-name' }, room.name)),
+                      h(
+                        'span',
+                        { className: 'am-vault-meta' },
+                        `${room.members.length} ${t('membersUnit')} · ${room.count} ${t('messagesUnit')}`,
+                      ),
+                    ),
                   ),
-                ),
-              )
+              roomEntry && !roomCreating
+                ? h(
+                    'button',
+                    {
+                      key: 'room-new',
+                      className: 'am-room-new',
+                      onClick: () => setRoomCreating(true),
+                    },
+                    `+ ${t('roomNew')}`,
+                  )
+                : null,
+            ]
           : data.vaults.length === 0
             ? h('p', { className: 'am-note-dim', style: { padding: '8px 10px' } }, t('emptyList'))
             : [
@@ -2347,12 +2394,14 @@ window.__ModuleLoader__.load({
         viewTabs,
         createCard,
         sideList,
-        h(
-          'div',
-          { className: 'am-side-foot' },
-          h('span', { className: 'am-side-label' }, t('dirTitle')),
-          h('span', { className: 'am-path' }, data.knowledgeDir),
-        ),
+        roomEntry
+          ? null
+          : h(
+              'div',
+              { className: 'am-side-foot' },
+              h('span', { className: 'am-side-label' }, t('dirTitle')),
+              h('span', { className: 'am-path' }, data.knowledgeDir),
+            ),
       )
 
       let body
@@ -3552,6 +3601,9 @@ window.__ModuleLoader__.load({
         roomData === null
           ? null
           : teamProjects.find(item => item.roomId === roomData.room.id && item.status === 'active') ?? null
+      // Team lead of the open room: derived from the active project, never
+      // stored on the room. Unbound rooms (and non-team rooms) get ''.
+      const roomLeadId = roomData === null ? '' : roomLeadOf(teamProjects, roomData.room.id)
       const agentNameOf = id => (data?.vaults ?? []).find(item => item.id === id)?.name ?? id
       const zhUi = String(locale ?? '').toLowerCase().startsWith('zh')
       const joinNames = list => list.join(zhUi ? '、' : ', ')
@@ -3578,6 +3630,9 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'am-msg-head' },
               h('span', { className: 'am-msg-from' }, name),
+              from.kind === 'agent' && from.id === roomLeadId
+                ? h('span', { className: 'am-room-lead', title: t('roomLead') }, t('roomLead'))
+                : null,
               role === '' ? null : h('span', { className: `am-msg-role is-${kind}` }, role),
               h('time', { className: 'am-msg-time', dateTime: message.at, title }, ago(message.at, locale)),
             ),
@@ -3615,6 +3670,16 @@ window.__ModuleLoader__.load({
         }
         return nodes
       }
+
+      // Show the lead first: the badge is easier to find there, and the room
+      // member chips are ordered only for display (toggleMember still uses the
+      // room's stored member order).
+      const roomMemberVaults =
+        roomLeadId === ''
+          ? data.vaults
+          : [...data.vaults].sort((left, right) =>
+              left.id === roomLeadId ? -1 : right.id === roomLeadId ? 1 : 0,
+            )
 
       const roomMain =
         view !== 'rooms' || roomData === null
@@ -3657,7 +3722,7 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'am-members-list' },
-                  data.vaults.map(item => {
+                  roomMemberVaults.map(item => {
                     const joined = roomData.room.members.includes(item.id)
                     return h(
                       'button',
@@ -3670,6 +3735,9 @@ window.__ModuleLoader__.load({
                       },
                       h('span', { className: 'am-member-avatar', 'aria-hidden': 'true' }, initialOf(item.name)),
                       h('span', { className: 'am-member-name' }, item.name),
+                      item.id === roomLeadId
+                        ? h('span', { className: 'am-room-lead', title: t('roomLead') }, t('roomLead'))
+                        : null,
                       h('span', { className: 'am-member-mark', 'aria-hidden': 'true' }, joined ? '✓' : '+'),
                     )
                   }),
@@ -3739,6 +3807,31 @@ window.__ModuleLoader__.load({
               ),
             )
 
+      const roomPickMain =
+        roomEntry && view === 'rooms' && roomId === ''
+          ? h(
+              'section',
+              { className: 'am-main' },
+              h(
+                'div',
+                { className: 'am-room-empty' },
+                h(
+                  'svg',
+                  {
+                    className: 'am-room-empty-icon',
+                    viewBox: '0 0 24 24',
+                    fill: 'none',
+                    stroke: 'currentColor',
+                    strokeWidth: 1.6,
+                    'aria-hidden': 'true',
+                  },
+                  h('path', { d: 'M4.5 5.5h15v10.5h-9l-6 4.5v-15z', strokeLinejoin: 'round' }),
+                ),
+                h('p', { className: 'am-room-empty-title' }, rooms.length === 0 ? t('roomsEmpty') : t('roomPick')),
+              ),
+            )
+          : null
+
       const confirmModal = confirmView
         ? h(
             'div',
@@ -3766,7 +3859,7 @@ window.__ModuleLoader__.load({
           )
         : null
 
-      return h('div', { className: 'am-root' }, side, view === 'rooms' ? roomMain : main, confirmModal)
+      return h('div', { className: 'am-root' }, side, view === 'rooms' ? roomMain ?? roomPickMain : main, confirmModal)
     }
 
     // ── new-conversation agent picker ───────────────────────────────────────
@@ -4171,6 +4264,30 @@ window.__ModuleLoader__.load({
         h('circle', { cx: 12, cy: 8, r: 3.2 }),
         h('path', { d: 'M5.5 20c0-3.2 2.9-5.2 6.5-5.2s6.5 2 6.5 5.2' }),
         h('path', { d: 'M17.4 5.2h3.2M17.4 8h3.2M17.4 10.8h3.2' }),
+      )
+    }
+
+    /** Sidebar glyph for the rooms entry: two stacked speech bubbles, so it
+        reads as a conversation list rather than another agent. */
+    function RoomIcon(props) {
+      const size = typeof props.size === 'number' ? props.size : 18
+      const stroke = props.active ? 'var(--dsw-alias-state-business-primary)' : 'currentColor'
+      return h(
+        'svg',
+        {
+          viewBox: '0 0 24 24',
+          width: size,
+          height: size,
+          fill: 'none',
+          stroke,
+          strokeWidth: 1.6,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': true,
+          style: { display: 'block' },
+        },
+        h('path', { d: 'M4.5 5.5h11.5v8H10l-3.5 3v-3H4.5v-8z' }),
+        h('path', { d: 'M8.5 11.8h7.5v6h-3l-2.5 2v-2h-2v-6z' }),
       )
     }
 
@@ -5304,6 +5421,16 @@ window.__ModuleLoader__.load({
         ),
       )
 
+      // Rooms get their own sidebar entry next to Agents. The host keys the
+      // main slot by this id, so the second registration below renders the same
+      // Panel component in rooms-only mode.
+      ctx.slots.inject('sidebar.panellist', () =>
+        ctx.slots.register(
+          { name: 'sidebar.panellist', id: 'agent-rooms', order: 21, label: () => t('navRooms') },
+          props => h(RoomIcon, props),
+        ),
+      )
+
       ctx.slots.inject('conversation.hero.options', () =>
         ctx.slots.register(
           { name: 'conversation.hero.options', id: 'agent-memory', order: 10, label: () => t('binding') },
@@ -5328,6 +5455,12 @@ window.__ModuleLoader__.load({
       ctx.slots.inject('main', () =>
         ctx.slots.register({ name: 'main', key: 'agent-memory' }, props =>
           h(Panel, { ...props, t, getLocale: locale, uiWorkspace: () => ctx.get('uiWorkspace') }),
+        ),
+      )
+
+      ctx.slots.inject('main', () =>
+        ctx.slots.register({ name: 'main', key: 'agent-rooms' }, props =>
+          h(Panel, { ...props, t, getLocale: locale, uiWorkspace: () => ctx.get('uiWorkspace'), mode: 'rooms' }),
         ),
       )
     }

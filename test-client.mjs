@@ -81,6 +81,42 @@ annotated.messages[0].dispatched = ['a']
 assert.equal(roomDataSame(payload('m1'), annotated), false, 'a dispatch badge patched onto an old message must update the room')
 assert.equal(roomDataSame(null, payload('m1')), false, 'first load must install the room data')
 
+// 6. The team lead badge is derived from the active project bound to the room,
+//    not stored on the room. The pure function keeps "unbound rooms have no
+//    lead" and "paused projects stop granting it" testable without a DOM.
+const leadSource = raw.match(/function roomLeadOf\([^)]*\) \{[\s\S]*?\n    \}/)
+assert.ok(leadSource, 'client.js must define roomLeadOf() for the automatic lead badge')
+const roomLeadOf = new Function(`${leadSource[0]}; return roomLeadOf`)()
+assert.equal(
+  roomLeadOf([{ status: 'active', roomId: 'r-a', lead: 'a-lead' }], 'r-a'),
+  'a-lead',
+  'an active project bound to the room must return its lead',
+)
+assert.equal(
+  roomLeadOf([
+    { status: 'paused', roomId: 'r-a', lead: 'a-old' },
+    { status: 'active', roomId: 'r-a', lead: 'a-live' },
+  ], 'r-a'),
+  'a-live',
+  'only active projects grant the badge',
+)
+assert.equal(roomLeadOf([{ status: 'active', roomId: 'r-b', lead: 'a-lead' }], 'r-a'), '', 'a project bound to another room must not leak the badge')
+assert.equal(roomLeadOf([], 'r-a'), '', 'a room without a team project has no lead')
+assert.equal(roomLeadOf([{ status: 'active', roomId: 'r-a', lead: 'a-lead' }], ''), '', 'no room means no lead')
+
+// 7. Both sidebar entries and the lead badge need their own locale keys: the
+//    generic scan above catches a missing definition, but an explicit guard
+//    names the two new user-visible strings when they disappear.
+for (const key of ['navRooms', 'roomLead']) {
+  const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
+  assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
+}
+assert.match(raw, /id: 'agent-rooms'/, 'the rooms sidebar entry must register as agent-rooms')
+assert.match(raw, /key: 'agent-rooms'/, 'the main slot must render a panel for agent-rooms')
+assert.match(raw, /mode: 'rooms'/, 'the rooms panel must be mounted in rooms-only mode')
+assert.match(raw, /className: 'am-room-lead'/, 'the lead badge markup is missing')
+assert.match(raw, /roomLeadOf\(teamProjects, roomData\.room\.id\)/, 'the room must derive its lead from the active team project')
+
 assert.match(raw, /useLayoutEffect\(/, 'the initial jump must be a layout effect, not a guessed timeout')
 assert.match(raw, /ref: roomFlowRef/, 'the transcript container needs a ref so opening a room can scroll it')
 assert.match(raw, /onScroll: trackRoomScroll/, 'the transcript must track whether the reader is near the bottom')
@@ -88,4 +124,5 @@ assert.match(raw, /className: `am-msg is-\$\{kind\}`/, 'message bubbles must be 
 
 console.log(`client guard: ${keys.size} locale keys, no window.confirm()`)
 console.log('room scroll: open/append decision, follow threshold, poll dedupe covered')
+console.log('rooms entry + team lead: navRooms/roomLead keys, agent-rooms slot, roomLeadOf covered')
 console.log('ALL CLIENT TESTS PASSED')
