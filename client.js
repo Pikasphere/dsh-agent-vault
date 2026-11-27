@@ -15,7 +15,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect, useMemo, useCallback, useRef } = React
+    const { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } = React
 
     /** Sidebar → panel commands: "+" opens the panel's create form. */
     const sidebarBridge = { createAgent: false, onRequestCreateAgent: null }
@@ -115,9 +115,18 @@ window.__ModuleLoader__.load({
         roomsEmpty: '还没有讨论室。新建一个，再点下面的成员名字把智能体加进来。',
         roomName: '讨论室名称',
         roomNamePlaceholder: '例如：架构评审',
-        roomMembers: '成员（点击加入 / 移出）',
+        roomMembers: '成员',
+        roomMembersHint: '点击加入 / 移出',
+        roomMemberJoin: '加入讨论室',
+        roomMemberLeave: '移出讨论室',
         roomEmpty: '还没有发言。',
-        roomPlaceholder: '以你的身份说一句…（@成员 自动派发到它的对话；Enter 发送，Shift+Enter 换行）',
+        roomEmptyHint: '在下方输入第一句；用 @成员 可以把这句话派发到它的对话。',
+        roomComposeHint: 'Enter 发送 · Shift+Enter 换行 · @成员 派发',
+        roomToday: '今天',
+        roomYesterday: '昨天',
+        roomSenderAgent: '智能体',
+        roomSenderOther: '其他',
+        roomPlaceholder: '以你的身份说一句…',
         deleteRoom: '删除讨论室',
         send: '发送',
         membersUnit: '人',
@@ -420,9 +429,18 @@ window.__ModuleLoader__.load({
         roomsEmpty: 'No rooms yet. Create one, then click member names to add agents.',
         roomName: 'Room name',
         roomNamePlaceholder: 'e.g. Architecture review',
-        roomMembers: 'Members (click to add / remove)',
+        roomMembers: 'Members',
+        roomMembersHint: 'Click to add / remove',
+        roomMemberJoin: 'Join the room',
+        roomMemberLeave: 'Remove from the room',
         roomEmpty: 'No messages yet.',
-        roomPlaceholder: 'Say something as yourself… (@member dispatches it to that agent’s conversation; Enter sends, Shift+Enter adds a line)',
+        roomEmptyHint: 'Write the first message below; mention @agent to dispatch it to that agent’s conversation.',
+        roomComposeHint: 'Enter sends · Shift+Enter for a new line · @member dispatches',
+        roomToday: 'Today',
+        roomYesterday: 'Yesterday',
+        roomSenderAgent: 'agent',
+        roomSenderOther: 'other',
+        roomPlaceholder: 'Say something as yourself…',
         deleteRoom: 'Delete room',
         send: 'Send',
         membersUnit: 'members',
@@ -800,16 +818,67 @@ window.__ModuleLoader__.load({
 .am-view-tab{flex:1;padding:5px 8px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;font-weight:600;cursor:pointer}
 .am-view-tab:hover{color:var(--dsw-alias-label-primary)}
 .am-view-tab.is-active{border-color:var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 80%,transparent);color:var(--dsw-alias-label-primary)}
-.am-room-members{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:10px 26px;border-bottom:1px solid var(--dsw-alias-border-l1)}
-.am-member{padding:3px 10px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11.5px;font-weight:600;cursor:pointer}
+.am-room-head{flex-wrap:wrap}
+.am-room-stats{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.am-room-stat{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 45%,transparent);font-size:11.5px;line-height:18px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+.am-room-stat.is-team{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 8%,transparent);color:var(--dsw-alias-state-business-primary)}
+.am-room-members{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;padding:10px 26px;border-bottom:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 25%,transparent)}
+.am-room-members-label{display:flex;flex-direction:column;gap:1px;flex:none;padding-top:3px}
+.am-room-members-title{font-size:11px;line-height:16px;font-weight:650;color:var(--dsw-alias-label-secondary)}
+.am-room-members-hint{font-size:10px;line-height:15px;color:var(--dsw-alias-label-tertiary)}
+.am-members-list{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.am-member{display:inline-flex;align-items:center;gap:6px;padding:3px 10px 3px 4px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11.5px;font-weight:600;cursor:pointer;transition:border-color .14s ease,background .14s ease,color .14s ease}
 .am-member:hover{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l2)}
+.am-member:focus-visible{outline:2px solid color-mix(in srgb,var(--dsw-alias-state-business-primary) 55%,transparent);outline-offset:1px}
+.am-member-avatar{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex:none;border-radius:50%;background:color-mix(in srgb,var(--dsw-alias-label-tertiary) 14%,transparent);color:var(--dsw-alias-label-secondary);font-size:10px;font-weight:700;line-height:1}
+.am-member-name{max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.am-member-mark{font-size:10px;line-height:1;opacity:.7}
 .am-member.is-in{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent);color:var(--dsw-alias-state-success-primary)}
-.am-room-flow{flex:1;min-height:0;overflow-y:auto;padding:16px 26px;display:flex;flex-direction:column;gap:12px}
-.am-msg{display:flex;flex-direction:column;gap:3px;max-width:720px}
-.am-msg-head{display:flex;align-items:baseline;gap:8px}
-.am-msg-from{font-size:12px;font-weight:650;color:var(--dsw-alias-label-primary)}
-.am-msg-text{font-size:13px;line-height:1.65;white-space:pre-wrap;color:var(--dsw-alias-label-secondary)}
-.am-room-compose{display:flex;flex-direction:column;gap:8px;padding:12px 26px 18px;border-top:1px solid var(--dsw-alias-border-l1)}
+.am-member.is-in .am-member-avatar{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 22%,transparent);color:var(--dsw-alias-state-success-primary)}
+.am-member.is-in .am-member-mark{opacity:1}
+.am-room-flow{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:18px 26px 22px;display:flex;flex-direction:column;gap:14px;scrollbar-width:thin;scrollbar-color:var(--dsw-alias-border-l2) transparent}
+.am-room-flow::-webkit-scrollbar{width:8px}
+.am-room-flow::-webkit-scrollbar-track{background:transparent}
+.am-room-flow::-webkit-scrollbar-thumb{border-radius:999px;border:2px solid transparent;background:color-mix(in srgb,var(--dsw-alias-label-tertiary) 35%,transparent);background-clip:padding-box}
+.am-room-flow::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--dsw-alias-label-secondary) 55%,transparent);background-clip:padding-box}
+.am-room-day{display:flex;align-items:center;gap:10px;flex:none;align-self:stretch;color:var(--dsw-alias-label-tertiary);font-size:10.5px;line-height:16px;letter-spacing:.02em}
+.am-room-day::before,.am-room-day::after{content:'';flex:1;height:1px;background:var(--dsw-alias-border-l1)}
+.am-room-day span{flex:none;padding:1px 9px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 55%,transparent)}
+.am-msg{display:flex;align-items:flex-start;gap:9px;max-width:min(720px,88%);align-self:flex-start}
+.am-msg.is-self{align-self:flex-end;flex-direction:row-reverse}
+.am-msg-avatar{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;flex:none;margin-top:2px;border-radius:50%;border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 70%,transparent);color:var(--dsw-alias-label-secondary);font-size:11px;font-weight:700;line-height:1}
+.am-msg.is-self .am-msg-avatar{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 40%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 16%,transparent);color:var(--dsw-alias-state-business-primary)}
+.am-msg-body{display:flex;flex-direction:column;gap:4px;min-width:0}
+.am-msg.is-self .am-msg-body{align-items:flex-end}
+.am-msg-head{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;max-width:100%}
+.am-msg.is-self .am-msg-head{justify-content:flex-end}
+.am-msg-from{font-size:12px;font-weight:650;color:var(--dsw-alias-label-primary);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.am-msg-role{flex:none;padding:0 5px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-tertiary);font-size:9.5px;line-height:14px;font-weight:600}
+.am-msg-role.is-agent{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 8%,transparent);color:var(--dsw-alias-state-business-primary)}
+.am-msg-role.is-other{background:color-mix(in srgb,var(--dsw-alias-label-tertiary) 8%,transparent);color:var(--dsw-alias-label-secondary)}
+.am-msg-time{flex:none;font-size:10.5px;line-height:15px;color:var(--dsw-alias-label-tertiary);white-space:nowrap;font-variant-numeric:tabular-nums}
+.am-msg-bubble{max-width:100%;padding:9px 12px;border-radius:4px 12px 12px 12px;border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 62%,transparent);box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.am-msg.is-self .am-msg-bubble{border-radius:12px 4px 12px 12px;border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 30%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 11%,transparent);box-shadow:none}
+.am-msg.is-other .am-msg-bubble{border-style:dashed;background:transparent;box-shadow:none}
+.am-msg-text{font-size:13px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;color:var(--dsw-alias-label-secondary)}
+.am-msg.is-self .am-msg-text{color:var(--dsw-alias-label-primary)}
+.am-msg-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.am-msg.is-self .am-msg-badges{justify-content:flex-end}
+.am-msg-badge{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;border:1px solid;font-size:10px;line-height:16px;font-variant-numeric:tabular-nums}
+.am-msg-badge.is-ok{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 40%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,transparent);color:var(--dsw-alias-state-success-primary)}
+.am-msg-badge.is-fail{border-color:color-mix(in srgb,var(--dsw-alias-state-danger-primary,var(--dsw-alias-state-business-primary)) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-danger-primary,var(--dsw-alias-state-business-primary)) 9%,transparent);color:var(--dsw-alias-state-danger-primary,var(--dsw-alias-state-business-primary))}
+.am-room-empty{flex:1;min-height:220px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;padding:32px 20px;text-align:center}
+.am-room-empty-icon{width:38px;height:38px;color:var(--dsw-alias-label-tertiary);opacity:.75}
+.am-room-empty-title{margin:0;font-size:13px;font-weight:650;color:var(--dsw-alias-label-secondary)}
+.am-room-empty-hint{margin:0;max-width:320px;font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-tertiary)}
+.am-room-compose{padding:12px 26px 16px;border-top:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 30%,transparent)}
+.am-compose-box{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:14px;border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 55%,transparent);transition:border-color .14s ease,box-shadow .14s ease}
+.am-compose-box:focus-within{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 55%,var(--dsw-alias-border-l1));box-shadow:0 0 0 3px color-mix(in srgb,var(--dsw-alias-state-business-primary) 10%,transparent)}
+.am-room-input{width:100%;box-sizing:border-box;min-height:54px;max-height:160px;resize:vertical;padding:2px;border:0;border-radius:0;background:transparent;box-shadow:none;outline:none;font-size:13px;line-height:1.65}
+.am-room-input:focus{border:0}
+.am-compose-bar{display:flex;align-items:center;gap:10px}
+.am-compose-hint{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;line-height:15px;color:var(--dsw-alias-label-tertiary)}
+.am-send{flex:none;margin-left:auto;padding:5px 16px;border-radius:999px}
 .am-split{display:flex;flex-direction:column;gap:10px;max-width:760px}
 .am-card{padding:14px;border-radius:12px;border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 35%,transparent);display:flex;flex-direction:column;gap:9px}
 .am-danger-card{border-color:color-mix(in srgb,var(--dsw-alias-state-danger-primary,var(--dsw-alias-state-business-primary)) 40%,transparent)}
@@ -861,9 +930,14 @@ window.__ModuleLoader__.load({
   .am-tab{padding:8px 2px;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .am-body{padding:12px}
   .am-empty{padding:24px 12px}
-  .am-room-members{padding:8px 12px}
-  .am-room-flow{padding:12px}
-  .am-room-compose{padding:10px 12px 14px}
+  .am-room-members{padding:8px 12px;gap:6px}
+  .am-room-members-label{flex-direction:row;align-items:baseline;gap:6px;width:100%;padding-top:0}
+  .am-room-flow{padding:12px 10px 16px;gap:12px}
+  .am-msg{max-width:94%}
+  .am-msg-avatar{width:22px;height:22px;font-size:10px}
+  .am-room-compose{padding:8px 10px 12px}
+  .am-compose-hint{display:none}
+  .am-send{min-height:34px}
   /* thumbs need a real target: 40px tall actions, full-width text */
   .am-modal-mask{padding:16px}
   .am-modal-actions{flex-direction:column-reverse;gap:8px}
@@ -935,6 +1009,81 @@ window.__ModuleLoader__.load({
       return zh ? `${days} 天前` : `${days}d ago`
     }
 
+    // ── room view helpers ───────────────────────────────────────────────────
+    /** Distance from the bottom (px) that still counts as "following along". */
+    function roomNearBottom(el, slack = 96) {
+      if (el === null || el === undefined) return true
+      return el.scrollHeight - el.scrollTop - el.clientHeight <= slack
+    }
+
+    /** Jump to the newest message without animation: smooth scrolling through a
+        long transcript would show its first messages for a moment, then race. */
+    function roomScrollToBottom(el) {
+      if (el === null || el === undefined) return
+      el.scrollTop = el.scrollHeight
+    }
+
+    /** What the transcript should do when the committed room data changes:
+        'pin' on opening/switching (or a cleared room), 'follow' for an appended
+        message while the reader is at the bottom, '' for no movement. */
+    function roomScrollPlan(seen, roomId, count, tail, follow) {
+      if (seen.roomId !== roomId || seen.count > count) return 'pin'
+      if (count > seen.count || tail !== seen.tail) return follow ? 'follow' : ''
+      return ''
+    }
+
+    /** How often the open room checks for messages written outside this panel. */
+    const ROOM_POLL_MS = 5000
+
+    /** Whether two room.read payloads show the same transcript, so the poll can
+        keep the previous object and skip a re-render (and a scroll recheck). */
+    function roomDataSame(a, b) {
+      if (a === b) return true
+      if (a === null || b === null) return false
+      const roomA = a.room ?? {}
+      const roomB = b.room ?? {}
+      if (roomA.id !== roomB.id || roomA.name !== roomB.name || a.total !== b.total) return false
+      const membersA = roomA.members ?? []
+      const membersB = roomB.members ?? []
+      if (membersA.length !== membersB.length || membersA.some((id, index) => id !== membersB[index])) return false
+      const messagesA = Array.isArray(a.messages) ? a.messages : []
+      const messagesB = Array.isArray(b.messages) ? b.messages : []
+      if (messagesA.length !== messagesB.length) return false
+      // Message text is append-only, so identities plus the dispatch badge sizes
+      // are enough: a new reply changes the list, and a dispatch result patches
+      // annotations onto an existing message without changing its id. Comparing
+      // the whole transcript as JSON every few seconds would copy every message.
+      for (let index = 0; index < messagesA.length; index += 1) {
+        const left = messagesA[index]
+        const right = messagesB[index]
+        if (left.id !== right.id) return false
+        if ((left.dispatched?.length ?? 0) !== (right.dispatched?.length ?? 0)) return false
+        if ((left.dispatchFailed?.length ?? 0) !== (right.dispatchFailed?.length ?? 0)) return false
+      }
+      return true
+    }
+
+    /** First visible character of a name, for the little avatar circles. */
+    function initialOf(name) {
+      return Array.from(String(name ?? '').trim())[0] ?? '?'
+    }
+
+    /** Day label for the separator between message groups. */
+    function roomDayLabel(value, locale, t) {
+      const time = Date.parse(value)
+      if (Number.isNaN(time)) return ''
+      const date = new Date(time)
+      const now = new Date()
+      // UTC midnights of the local calendar dates: immune to DST hour shifts.
+      const dayStart = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
+      const todayStart = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())
+      const days = Math.round((todayStart - dayStart) / 86400000)
+      if (days === 0) return t('roomToday')
+      if (days === 1) return t('roomYesterday')
+      const zh = String(locale ?? '').toLowerCase().startsWith('zh')
+      return date.toLocaleDateString(zh ? 'zh-CN' : 'en-US', { year: 'numeric', month: 'short', day: 'numeric' })
+    }
+
     // ── controls ────────────────────────────────────────────────────────────
     function Switch(props) {
       return h(
@@ -994,6 +1143,13 @@ window.__ModuleLoader__.load({
       const [roomName, setRoomName] = useState('')
       const [roomCreating, setRoomCreating] = useState(false)
       const [roomVersion, setRoomVersion] = useState(0)
+      // Scroll state for the room transcript: the ref is the scroll container,
+      // `roomFollow` is true while the reader sits near the bottom, and
+      // `roomSeen` remembers the committed tail so an appended message can be
+      // told apart from opening or switching a room.
+      const roomFlowRef = useRef(null)
+      const roomFollow = useRef(true)
+      const roomSeen = useRef({ roomId: '', count: -1, tail: '' })
       // Team projects and rooms, for the agent list, the agent header and the room page.
       const [teamProjects, setTeamProjects] = useState([])
       const [teamRooms, setTeamRooms] = useState([])
@@ -1238,27 +1394,68 @@ window.__ModuleLoader__.load({
         }
       }, [view, roomVersion])
 
+      // Room transcripts also change from outside this panel (an agent speaks
+      // through agent_room), so the open room polls while it is on screen. The
+      // scroll effect below follows the append only when the reader is near the
+      // bottom, which makes the poll safe to run while someone reads history.
       useEffect(() => {
-        if (roomId === '') {
-          setRoomData(null)
+        if (view !== 'rooms' || roomId === '') {
+          if (roomId === '') setRoomData(null)
           return undefined
         }
         let live = true
-        request('/op', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ op: 'room.read', args: { id: roomId } }),
-        })
-          .then(payload => {
-            if (live) setRoomData(payload.value ?? null)
+        let timer = 0
+        const load = () => {
+          request('/op', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ op: 'room.read', args: { id: roomId } }),
           })
-          .catch(error => {
-            if (live) setFailure(String(error?.message ?? error))
-          })
+            .then(payload => {
+              if (!live) return
+              const next = payload.value ?? null
+              setRoomData(current => (roomDataSame(current, next) ? current : next))
+            })
+            .catch(error => {
+              if (live) setFailure(String(error?.message ?? error))
+            })
+            .finally(() => {
+              if (live) timer = setTimeout(load, ROOM_POLL_MS)
+            })
+        }
+        load()
         return () => {
           live = false
+          clearTimeout(timer)
         }
-      }, [roomId, roomVersion])
+      }, [view, roomId, roomVersion])
+
+      // Scrolling the transcript is a layout concern, so it runs in a layout
+      // effect: the DOM is final but the frame has not painted yet, which means
+      // opening a 50-message room shows the newest line directly instead of
+      // flashing the top. A timeout would only guess when layout is done.
+      // Opening or switching a room always pins to the bottom; a message that
+      // arrives later (send, reload) follows only if the reader was already
+      // near the bottom, so reading history is never yanked back.
+      useLayoutEffect(() => {
+        const flow = roomFlowRef.current
+        if (view !== 'rooms' || roomData === null || flow === null) {
+          roomFollow.current = true
+          roomSeen.current = { roomId: '', count: -1, tail: '' }
+          return
+        }
+        const messages = Array.isArray(roomData.messages) ? roomData.messages : []
+        const tail = messages.length > 0 ? (messages[messages.length - 1].id ?? '') : ''
+        const plan = roomScrollPlan(roomSeen.current, roomData.room.id, messages.length, tail, roomFollow.current)
+        roomSeen.current = { roomId: roomData.room.id, count: messages.length, tail }
+        if (plan === '') return
+        roomScrollToBottom(flow)
+        roomFollow.current = true
+      }, [view, roomData])
+
+      const trackRoomScroll = useCallback(event => {
+        roomFollow.current = roomNearBottom(event.currentTarget)
+      }, [])
 
       useEffect(() => {
         if (!vault || tab !== 'journal') return undefined
@@ -1469,6 +1666,9 @@ window.__ModuleLoader__.load({
         const sent = await call('room.say', { id: roomId, text })
         if (sent) {
           setRoomDraft('')
+          // Sending is an explicit "show me the newest line": follow the append
+          // even if the reader had scrolled up before typing.
+          roomFollow.current = true
           setRoomVersion(value => value + 1)
         }
       }
@@ -3353,6 +3553,69 @@ window.__ModuleLoader__.load({
           ? null
           : teamProjects.find(item => item.roomId === roomData.room.id && item.status === 'active') ?? null
       const agentNameOf = id => (data?.vaults ?? []).find(item => item.id === id)?.name ?? id
+      const zhUi = String(locale ?? '').toLowerCase().startsWith('zh')
+      const joinNames = list => list.join(zhUi ? '、' : ', ')
+
+      /** One transcript message: sender avatar, name, optional role chip, time,
+          bubble and dispatch badges. `kind` picks the me / agent / other look. */
+      const roomMessageNode = message => {
+        const from = message.from ?? {}
+        const name = String(from.name || from.id || '?')
+        const kind = from.kind === 'user' ? 'self' : from.kind === 'agent' ? 'agent' : 'other'
+        const role = kind === 'self' ? '' : kind === 'agent' ? t('roomSenderAgent') : t('roomSenderOther')
+        const stamp = Date.parse(message.at)
+        const title = Number.isNaN(stamp) ? undefined : new Date(stamp).toLocaleString(zhUi ? 'zh-CN' : 'en-US')
+        const dispatched = Array.isArray(message.dispatched) ? message.dispatched.map(agentNameOf) : []
+        const failed = Array.isArray(message.dispatchFailed) ? message.dispatchFailed.map(agentNameOf) : []
+        return h(
+          'article',
+          { key: message.id, className: `am-msg is-${kind}` },
+          h('span', { className: 'am-msg-avatar', 'aria-hidden': 'true' }, initialOf(name)),
+          h(
+            'div',
+            { className: 'am-msg-body' },
+            h(
+              'div',
+              { className: 'am-msg-head' },
+              h('span', { className: 'am-msg-from' }, name),
+              role === '' ? null : h('span', { className: `am-msg-role is-${kind}` }, role),
+              h('time', { className: 'am-msg-time', dateTime: message.at, title }, ago(message.at, locale)),
+            ),
+            h('div', { className: 'am-msg-bubble' }, h('div', { className: 'am-msg-text' }, message.text)),
+            dispatched.length === 0 && failed.length === 0
+              ? null
+              : h(
+                  'div',
+                  { className: 'am-msg-badges' },
+                  dispatched.length === 0
+                    ? null
+                    : h('span', { className: 'am-msg-badge is-ok' }, `✓ ${t('roomDispatched')} → ${joinNames(dispatched)}`),
+                  failed.length === 0
+                    ? null
+                    : h('span', { className: 'am-msg-badge is-fail' }, `✕ ${t('roomDispatchFailed')} ← ${joinNames(failed)}`),
+                ),
+          ),
+        )
+      }
+
+      /** Messages in order, with a day separator whenever the date changes. */
+      const roomMessageNodes = () => {
+        const messages = Array.isArray(roomData.messages) ? roomData.messages : []
+        const nodes = []
+        let day = ''
+        for (const message of messages) {
+          const stamp = Date.parse(message.at)
+          const key = Number.isNaN(stamp) ? '' : new Date(stamp).toDateString()
+          const label = roomDayLabel(message.at, locale, t)
+          if (label !== '' && key !== day) {
+            day = key
+            nodes.push(h('div', { key: `day:${key}`, className: 'am-room-day' }, h('span', null, label)))
+          }
+          nodes.push(roomMessageNode(message))
+        }
+        return nodes
+      }
+
       const roomMain =
         view !== 'rooms' || roomData === null
           ? null
@@ -3361,16 +3624,19 @@ window.__ModuleLoader__.load({
               { className: 'am-main' },
               h(
                 'header',
-                { className: 'am-head' },
+                { className: 'am-head am-room-head' },
                 h(
                   'div',
                   { className: 'am-head-main' },
                   h('h2', { className: 'am-head-name' }, roomData.room.name),
                   h(
-                    'p',
-                    { className: 'am-head-sub' },
-                    `${roomData.room.members.length} ${t('membersUnit')} · ${roomData.total} ${t('messagesUnit')}` +
-                      (boundTeam === null ? '' : ` · ${t('roomTeam')}：${boundTeam.name}`),
+                    'div',
+                    { className: 'am-head-sub am-room-stats' },
+                    h('span', { className: 'am-room-stat' }, `${roomData.room.members.length} ${t('membersUnit')}`),
+                    h('span', { className: 'am-room-stat' }, `${roomData.total} ${t('messagesUnit')}`),
+                    boundTeam === null
+                      ? null
+                      : h('span', { className: 'am-room-stat is-team' }, `${t('roomTeam')}：${boundTeam.name}`),
                   ),
                 ),
                 h(
@@ -3382,67 +3648,92 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'am-room-members' },
-                h('span', { className: 'am-label' }, t('roomMembers')),
-                data.vaults.map(item =>
-                  h(
-                    'button',
-                    {
-                      key: item.id,
-                      className: `am-member${roomData.room.members.includes(item.id) ? ' is-in' : ''}`,
-                      onClick: () => void toggleMember(item.id),
-                    },
-                    roomData.room.members.includes(item.id) ? `✓ ${item.name}` : `+ ${item.name}`,
-                  ),
+                h(
+                  'span',
+                  { className: 'am-room-members-label' },
+                  h('span', { className: 'am-room-members-title' }, t('roomMembers')),
+                  h('span', { className: 'am-room-members-hint' }, t('roomMembersHint')),
+                ),
+                h(
+                  'div',
+                  { className: 'am-members-list' },
+                  data.vaults.map(item => {
+                    const joined = roomData.room.members.includes(item.id)
+                    return h(
+                      'button',
+                      {
+                        key: item.id,
+                        className: `am-member${joined ? ' is-in' : ''}`,
+                        title: joined ? t('roomMemberLeave') : t('roomMemberJoin'),
+                        'aria-pressed': joined ? 'true' : 'false',
+                        onClick: () => void toggleMember(item.id),
+                      },
+                      h('span', { className: 'am-member-avatar', 'aria-hidden': 'true' }, initialOf(item.name)),
+                      h('span', { className: 'am-member-name' }, item.name),
+                      h('span', { className: 'am-member-mark', 'aria-hidden': 'true' }, joined ? '✓' : '+'),
+                    )
+                  }),
                 ),
               ),
               h(
                 'div',
-                { className: 'am-room-flow' },
+                {
+                  className: 'am-room-flow',
+                  ref: roomFlowRef,
+                  onScroll: trackRoomScroll,
+                },
                 roomData.messages.length === 0
-                  ? h('p', { className: 'am-note-dim' }, t('roomEmpty'))
-                  : roomData.messages.map(message =>
+                  ? h(
+                      'div',
+                      { className: 'am-room-empty' },
                       h(
-                        'div',
-                        { key: message.id, className: 'am-msg' },
-                        h(
-                          'div',
-                          { className: 'am-msg-head' },
-                          h('span', { className: 'am-msg-from' }, message.from.name || message.from.id),
-                          h('span', { className: 'am-note-dim' }, ago(message.at, locale)),
-                        ),
-                        h('div', { className: 'am-msg-text' }, message.text),
-                        Array.isArray(message.dispatched) && message.dispatched.length > 0
-                          ? h('div', { className: 'am-note-dim' }, `${t('roomDispatched')} → ${message.dispatched.map(agentNameOf).join('、')}`)
-                          : null,
-                        Array.isArray(message.dispatchFailed) && message.dispatchFailed.length > 0
-                          ? h('div', { className: 'am-note-dim' }, `${t('roomDispatchFailed')} ← ${message.dispatchFailed.map(agentNameOf).join('、')}`)
-                          : null,
+                        'svg',
+                        {
+                          className: 'am-room-empty-icon',
+                          viewBox: '0 0 24 24',
+                          fill: 'none',
+                          stroke: 'currentColor',
+                          strokeWidth: 1.6,
+                          'aria-hidden': 'true',
+                        },
+                        h('path', { d: 'M4.5 5.5h15v10.5h-9l-6 4.5v-15z', strokeLinejoin: 'round' }),
                       ),
-                    ),
+                      h('p', { className: 'am-room-empty-title' }, t('roomEmpty')),
+                      h('p', { className: 'am-room-empty-hint' }, t('roomEmptyHint')),
+                    )
+                  : roomMessageNodes(),
               ),
               h(
                 'div',
                 { className: 'am-room-compose' },
-                h('textarea', {
-                  className: 'am-textarea',
-                  style: { minHeight: 64, maxHeight: 160 },
-                  value: roomDraft,
-                  placeholder: t('roomPlaceholder'),
-                  onChange: event => setRoomDraft(event.target.value),
-                  onKeyDown: event => {
-                    if (event.key === 'Enter' && !event.shiftKey) {
-                      event.preventDefault()
-                      void sendRoom()
-                    }
-                  },
-                }),
                 h(
                   'div',
-                  { className: 'am-row am-row-end' },
+                  { className: 'am-compose-box' },
+                  h('textarea', {
+                    className: 'am-textarea am-room-input',
+                    value: roomDraft,
+                    placeholder: t('roomPlaceholder'),
+                    onChange: event => setRoomDraft(event.target.value),
+                    onKeyDown: event => {
+                      if (event.key === 'Enter' && !event.shiftKey) {
+                        event.preventDefault()
+                        void sendRoom()
+                      }
+                    },
+                  }),
                   h(
-                    'button',
-                    { className: 'am-btn am-btn-primary', disabled: busy !== '' || roomDraft.trim() === '', onClick: () => void sendRoom() },
-                    t('send'),
+                    'div',
+                    { className: 'am-compose-bar' },
+                    h('span', { className: 'am-compose-hint' }, t('roomComposeHint')),
+                    h(
+                      'button',
+                      {
+                        className: 'am-btn am-btn-primary am-send',
+                        disabled: busy !== '' || roomDraft.trim() === '',
+                        onClick: () => void sendRoom(),
+                      },
+                      t('send'),
+                    ),
                   ),
                 ),
               ),

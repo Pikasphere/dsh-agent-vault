@@ -36,5 +36,56 @@ for (const key of keys) {
 }
 assert.deepEqual(missing, [], `locale keys used by t() but missing in zh/en: ${missing.join(', ')}`)
 
+// 3. The room transcript must land on the newest message when it is opened or
+//    switched, and an appended message must only follow while the reader is
+//    near the bottom. The follow decision is a pure function, so it can be
+//    exercised here without a DOM or React: extracting it also keeps a refactor
+//    from silently dropping the "reading history is never yanked back" rule.
+const nearBottomSource = raw.match(/function roomNearBottom\(el[^)]*\) \{[\s\S]*?\n    \}/)
+assert.ok(nearBottomSource, 'client.js must define roomNearBottom() for the scroll-follow decision')
+const roomNearBottom = new Function(`${nearBottomSource[0]}; return roomNearBottom`)()
+assert.equal(roomNearBottom({ scrollHeight: 1200, scrollTop: 1030, clientHeight: 100 }), true, 'within 96px of the bottom must keep following')
+assert.equal(roomNearBottom({ scrollHeight: 1200, scrollTop: 900, clientHeight: 100 }), false, 'reading history must not be pulled back')
+assert.equal(roomNearBottom(null), true, 'without a mounted container there is nothing to preserve')
+
+// 4. The open/switch/append decision itself: opening or switching a room always
+//    pins to the bottom, an append follows only when the reader was at the
+//    bottom, and re-reading unchanged data never moves the scroll position.
+const planSource = raw.match(/function roomScrollPlan\([^)]*\) \{[\s\S]*?\n    \}/)
+assert.ok(planSource, 'client.js must define roomScrollPlan() for the open/append decision')
+const roomScrollPlan = new Function(`${planSource[0]}; return roomScrollPlan`)()
+const seen = (roomId, count, tail) => ({ roomId, count, tail })
+assert.equal(roomScrollPlan(seen('', -1, ''), 'r-a', 0, '', false), 'pin', 'first load must pin to the newest message')
+assert.equal(roomScrollPlan(seen('r-a', 3, 'm3'), 'r-b', 1, 'm1', false), 'pin', 'switching rooms must pin even when the reader had scrolled up')
+assert.equal(roomScrollPlan(seen('r-a', 3, 'm3'), 'r-a', 4, 'm4', true), 'follow', 'an append at the bottom must follow')
+assert.equal(roomScrollPlan(seen('r-a', 3, 'm3'), 'r-a', 4, 'm4', false), '', 'an append while reading history must not move')
+assert.equal(roomScrollPlan(seen('r-a', 3, 'm3'), 'r-a', 3, 'm3', true), '', 'unchanged data must not move')
+assert.equal(roomScrollPlan(seen('r-a', 3, 'm3'), 'r-a', 0, '', true), 'pin', 'a cleared room jumps back to the empty state')
+
+// 5. The room poll must notice new content, but keep the previous object when
+//    nothing changed so it does not re-render the panel (and recheck scrolling)
+//    every few seconds.
+const sameSource = raw.match(/function roomDataSame\([^)]*\) \{[\s\S]*?\n    \}/)
+assert.ok(sameSource, 'client.js must define roomDataSame() for the room poll')
+const roomDataSame = new Function(`${sameSource[0]}; return roomDataSame`)()
+const payload = (tailId, members = ['a']) => ({
+  room: { id: 'r-a', name: 'Room', members },
+  total: 1,
+  messages: [{ id: tailId, text: 'hello' }],
+})
+assert.equal(roomDataSame(payload('m1'), payload('m1')), true, 'an unchanged poll result must not replace the object')
+assert.equal(roomDataSame(payload('m1'), payload('m2')), false, 'a new tail message must update the room')
+assert.equal(roomDataSame(payload('m1'), payload('m1', ['a', 'b'])), false, 'a member change must update the room')
+const annotated = payload('m1')
+annotated.messages[0].dispatched = ['a']
+assert.equal(roomDataSame(payload('m1'), annotated), false, 'a dispatch badge patched onto an old message must update the room')
+assert.equal(roomDataSame(null, payload('m1')), false, 'first load must install the room data')
+
+assert.match(raw, /useLayoutEffect\(/, 'the initial jump must be a layout effect, not a guessed timeout')
+assert.match(raw, /ref: roomFlowRef/, 'the transcript container needs a ref so opening a room can scroll it')
+assert.match(raw, /onScroll: trackRoomScroll/, 'the transcript must track whether the reader is near the bottom')
+assert.match(raw, /className: `am-msg is-\$\{kind\}`/, 'message bubbles must be classified as self / agent / other')
+
 console.log(`client guard: ${keys.size} locale keys, no window.confirm()`)
+console.log('room scroll: open/append decision, follow threshold, poll dedupe covered')
 console.log('ALL CLIENT TESTS PASSED')
