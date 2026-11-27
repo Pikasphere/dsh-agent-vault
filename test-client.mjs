@@ -161,9 +161,49 @@ for (const key of ['chooseAgents', 'noRoomMembers']) {
 }
 assert.ok(keys.size >= 288, `expected at least 288 locale keys after adding chooseAgents/noRoomMembers, found ${keys.size}`)
 
+// 9. The sidebar team block is rebuilt by an imperative 5s sync, outside React.
+//    Two regressions used to reset its scroll: the mount anchor became one of
+//    the plugin's own sections (so every sync re-inserted both hosts), and only
+//    the agent list's scrollTop was captured around that move. Keep the anchor
+//    picker and the scroll snapshot/restore pure enough to test here.
+const anchorSource = raw.match(/function sidebarAnchorOf\(children\) \{[\s\S]*?\n    \}/)
+assert.ok(anchorSource, 'client.js must define sidebarAnchorOf() so mount() does not anchor to its own sections')
+const sidebarAnchorOf = new Function(`${anchorSource[0]}; return sidebarAnchorOf`)()
+assert.equal(
+  sidebarAnchorOf([{ id: 'am-side-teams' }, { id: 'am-sidebar-agents' }, { id: 'shell-row' }])?.id,
+  'shell-row',
+  'the mount anchor must skip the plugin\'s own team and agent sections',
+)
+assert.equal(sidebarAnchorOf([{ id: 'am-sidebar-agents' }]), null, 'a region holding only our sections has no external anchor')
+assert.equal(sidebarAnchorOf([]), null, 'an empty region has no anchor')
+
+const scrollTopSource = raw.match(/function listScrollTop\(node\) \{[\s\S]*?\n    \}/)
+assert.ok(scrollTopSource, 'client.js must define listScrollTop() for the sidebar lists')
+const listScrollTop = new Function(`${scrollTopSource[0]}; return listScrollTop`)()
+assert.equal(listScrollTop({ querySelector: () => ({ scrollTop: 140 }) }), 140, 'a list scroll offset must be readable')
+assert.equal(listScrollTop(null), 0, 'a missing host has no scroll offset')
+assert.equal(listScrollTop({}), 0, 'a host without the list has no scroll offset')
+
+const restoreSource = raw.match(/function restoreListScroll\(node, value\) \{[\s\S]*?\n    \}/)
+assert.ok(restoreSource, 'client.js must define restoreListScroll() for the sidebar lists')
+const restoreListScroll = new Function(`${restoreSource[0]}; return restoreListScroll`)()
+const scrollList = { scrollTop: 0 }
+const scrollHost = { querySelector: () => scrollList }
+assert.equal(restoreListScroll(scrollHost, 140), true, 'a captured offset must be restorable')
+assert.equal(scrollList.scrollTop, 140, 'restoreListScroll must write the captured offset')
+assert.equal(restoreListScroll(scrollHost, 0), false, 'zero needs no restore')
+assert.equal(restoreListScroll(null, 140), false, 'a missing host must not throw')
+
+assert.match(raw, /sidebarAnchorOf\(area\.children\)/, 'anchorCandidates must use the own-section-skipping anchor')
+assert.match(raw, /const agentScroll = listScrollTop\(host\)/, 'mount() must capture the agent list scroll before moving hosts')
+assert.match(raw, /const teamScroll = listScrollTop\(teamsHost\)/, 'mount() must capture the team list scroll before moving hosts')
+assert.match(raw, /restoreListScroll\(teamsHost, teamScroll\)/, 'mount() must restore the team list scroll after moving hosts')
+assert.doesNotMatch(raw, /keepListScroll/, 'the old agent-only scroll snapshot must be gone')
+
 console.log(`client guard: ${keys.size} locale keys, no window.confirm()`)
 console.log('room scroll: open/append decision, follow threshold, poll dedupe covered')
 console.log('rooms entry + team lead: navRooms/roomLead keys, agent-rooms slot, roomLeadOf covered')
 console.log('member dialog: manageMembers keys, roomMemberDiff, confirm-only writes covered')
 console.log('member strip: joined-only list, chooseAgents/noRoomMembers covered')
+console.log('sidebar scroll: stable anchor, both list offsets captured and restored')
 console.log('ALL CLIENT TESTS PASSED')

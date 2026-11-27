@@ -1126,6 +1126,34 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** First child of a sidebar region that is not one of this plugin's two
+        sections. `firstElementChild` returned our own team block after the first
+        mount, so every 5s sync "moved" both sections in front of it again; that
+        reinsertion reset the team list's scroll. Skipping our own ids keeps the
+        anchor stable and mount() idempotent. */
+    function sidebarAnchorOf(children) {
+      for (const child of children) {
+        const id = child?.id
+        if (id !== 'am-sidebar-agents' && id !== 'am-side-teams') return child
+      }
+      return null
+    }
+
+    /** Scroll offset of one imperatively rendered sidebar list. */
+    function listScrollTop(node) {
+      const list = node?.querySelector?.('.am-side-agents-list') ?? null
+      return list === null ? 0 : list.scrollTop
+    }
+
+    /** Put a list back where the reader left it after its host was moved. */
+    function restoreListScroll(node, value) {
+      if (!(value > 0)) return false
+      const list = node?.querySelector?.('.am-side-agents-list') ?? null
+      if (list === null) return false
+      list.scrollTop = value
+      return true
+    }
+
     /** First visible character of a name, for the little avatar circles. */
     function initialOf(name) {
       return Array.from(String(name ?? '').trim())[0] ?? '?'
@@ -5216,8 +5244,10 @@ window.__ModuleLoader__.load({
           // column instead of before it.
           const area = document.querySelector('[class*="regionArea"]')
           if (area !== null) {
-            const first = area.firstElementChild
-            out.push({ before: first, root: area })
+            // Never anchor to our own sections: after the first mount they are
+            // the region's first children, and using one as `before` moved both
+            // blocks on every sync (resetting the team list's scroll).
+            out.push({ before: sidebarAnchorOf(area.children), root: area })
           }
           const row = document.querySelector('[data-row-key^="session:"]')
           if (row !== null) {
@@ -5471,16 +5501,24 @@ window.__ModuleLoader__.load({
           }
           // Re-inserting a node resets the scroll of its subtree, so a mount fix
           // triggered by a React re-render also threw the list back to the top.
-          const keepListScroll = host.querySelector('.am-side-agents-list')?.scrollTop ?? 0
-          if (host.parentElement !== root) root.insertBefore(host, area ?? root.firstChild)
-          else if (area !== null && host.nextElementSibling !== area) root.insertBefore(host, area)
-          if (teamsHost.parentElement !== root) root.insertBefore(teamsHost, host)
-          else if (teamsHost.nextElementSibling !== host) root.insertBefore(teamsHost, host)
-          renderTeams(teamsHost)
-          if (keepListScroll > 0) {
-            const list = host.querySelector('.am-side-agents-list')
-            if (list !== null) list.scrollTop = keepListScroll
+          // Keep both sections' offsets: the team list used to lose its place
+          // because only the agent list was captured here, and the 5s sync moved
+          // the team host before renderTeams could read its scrollTop.
+          const agentScroll = listScrollTop(host)
+          const teamScroll = listScrollTop(teamsHost)
+          const place = (node, before) => {
+            if (node.parentElement !== root) root.insertBefore(node, before)
+            else if (before === null ? root.lastElementChild !== node : node.nextElementSibling !== before) {
+              root.insertBefore(node, before)
+            }
           }
+          place(host, area)
+          place(teamsHost, host)
+          restoreListScroll(host, agentScroll)
+          restoreListScroll(teamsHost, teamScroll)
+          renderTeams(teamsHost)
+          restoreListScroll(host, agentScroll)
+          restoreListScroll(teamsHost, teamScroll)
           if (!layoutReported) {
             layoutReported = true
             const describe = node => {
@@ -5511,8 +5549,12 @@ window.__ModuleLoader__.load({
             observer?.disconnect()
             observedRoot = root
             observer = new MutationObserver(() => {
+              const agentScroll = listScrollTop(host)
+              const teamScroll = listScrollTop(teamsHost)
               if (!root.contains(host)) root.insertBefore(host, area)
               if (!root.contains(teamsHost)) root.insertBefore(teamsHost, host)
+              restoreListScroll(host, agentScroll)
+              restoreListScroll(teamsHost, teamScroll)
             })
             observer.observe(root, { childList: true })
           }
