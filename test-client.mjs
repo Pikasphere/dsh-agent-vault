@@ -117,6 +117,28 @@ assert.match(raw, /mode: 'rooms'/, 'the rooms panel must be mounted in rooms-onl
 assert.match(raw, /className: 'am-room-lead'/, 'the lead badge markup is missing')
 assert.match(raw, /roomLeadOf\(teamProjects, roomData\.room\.id\)/, 'the room must derive its lead from the active team project')
 
+// 8. Membership changes are a draft: the member strip only opens a dialog, the
+//    dialog computes a diff, and nothing is written until Confirm. The diff is
+//    pure, so all three shapes (add / remove / unchanged) stay testable.
+const memberDiffSource = raw.match(/function roomMemberDiff\([^)]*\) \{[\s\S]*?\n    \}/)
+assert.ok(memberDiffSource, 'client.js must define roomMemberDiff() for the member dialog')
+const roomMemberDiff = new Function(`${memberDiffSource[0]}; return roomMemberDiff`)()
+assert.deepEqual(roomMemberDiff(['a'], ['a', 'b']), { join: ['b'], leave: [] }, 'a newly ticked agent is a join')
+assert.deepEqual(roomMemberDiff(['a', 'b'], ['a']), { join: [], leave: ['b'] }, 'an unticked agent is a leave')
+assert.deepEqual(roomMemberDiff(['a', 'b'], ['b', 'a']), { join: [], leave: [] }, 'reordering the draft is not a membership change')
+assert.deepEqual(roomMemberDiff(undefined, ['a']), { join: ['a'], leave: [] }, 'a missing member list means nobody is in the room')
+
+for (const key of ['manageMembers', 'manageMembersHint', 'manageConfirm', 'manageCancel', 'manageFailed']) {
+  const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
+  assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
+}
+assert.match(raw, /confirmMemberDraft/, 'member changes must go through confirmMemberDraft()')
+assert.match(raw, /className: 'am-modal am-member-modal'/, 'the member management dialog markup is missing')
+assert.match(raw, /onClick: openMemberManager/, 'the member strip must open the management dialog')
+assert.match(raw, /applyMemberOp\('room\.join'/, 'confirmed joins must call room.join')
+assert.match(raw, /applyMemberOp\('room\.leave'/, 'confirmed leaves must call room.leave')
+assert.doesNotMatch(raw, /onClick: \(\) => void toggleMember\(/, 'the old one-click membership toggle must be gone')
+
 assert.match(raw, /useLayoutEffect\(/, 'the initial jump must be a layout effect, not a guessed timeout')
 assert.match(raw, /ref: roomFlowRef/, 'the transcript container needs a ref so opening a room can scroll it')
 assert.match(raw, /onScroll: trackRoomScroll/, 'the transcript must track whether the reader is near the bottom')
@@ -125,4 +147,5 @@ assert.match(raw, /className: `am-msg is-\$\{kind\}`/, 'message bubbles must be 
 console.log(`client guard: ${keys.size} locale keys, no window.confirm()`)
 console.log('room scroll: open/append decision, follow threshold, poll dedupe covered')
 console.log('rooms entry + team lead: navRooms/roomLead keys, agent-rooms slot, roomLeadOf covered')
+console.log('member dialog: manageMembers keys, roomMemberDiff, confirm-only writes covered')
 console.log('ALL CLIENT TESTS PASSED')

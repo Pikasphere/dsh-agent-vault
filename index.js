@@ -1632,6 +1632,10 @@ async function handleOp(ctx, store, rooms, journals, archives, recall, reveal, s
       return rooms.remove({ id: args.id })
     case 'room.members':
       return rooms.setMembers({ id: args.id, members: args.members })
+    case 'room.join':
+      return rooms.join({ id: args.id, member: args.member })
+    case 'room.leave':
+      return rooms.leave({ id: args.id, member: args.member })
     case 'room.read':
       return rooms.read({ id: args.id, limit: args.limit })
     case 'room.say': {

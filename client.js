@@ -117,7 +117,7 @@ window.__ModuleLoader__.load({
         roomName: '讨论室名称',
         roomNamePlaceholder: '例如：架构评审',
         roomMembers: '成员',
-        roomMembersHint: '点击加入 / 移出',
+        roomMembersHint: '点击打开成员管理',
         roomMemberJoin: '加入讨论室',
         roomMemberLeave: '移出讨论室',
         roomEmpty: '还没有发言。',
@@ -128,6 +128,11 @@ window.__ModuleLoader__.load({
         roomSenderAgent: '智能体',
         roomSenderOther: '其他',
         roomLead: '负责人',
+        manageMembers: '成员管理',
+        manageMembersHint: '勾选成员后点「确认」才会生效；取消、Esc 或点击遮罩会放弃本次改动。',
+        manageConfirm: '确认',
+        manageCancel: '取消',
+        manageFailed: '部分成员未能保存：',
         roomNew: '新建讨论室',
         roomPick: '从左侧选择一个讨论室，或新建一个。',
         roomPlaceholder: '以你的身份说一句…',
@@ -435,7 +440,7 @@ window.__ModuleLoader__.load({
         roomName: 'Room name',
         roomNamePlaceholder: 'e.g. Architecture review',
         roomMembers: 'Members',
-        roomMembersHint: 'Click to add / remove',
+        roomMembersHint: 'Click to manage members',
         roomMemberJoin: 'Join the room',
         roomMemberLeave: 'Remove from the room',
         roomEmpty: 'No messages yet.',
@@ -446,6 +451,11 @@ window.__ModuleLoader__.load({
         roomSenderAgent: 'agent',
         roomSenderOther: 'other',
         roomLead: 'Lead',
+        manageMembers: 'Manage members',
+        manageMembersHint: 'Changes apply only after Confirm; Cancel, Escape or the backdrop discards them.',
+        manageConfirm: 'Confirm',
+        manageCancel: 'Cancel',
+        manageFailed: 'Some changes could not be saved:',
         roomNew: 'New room',
         roomPick: 'Pick a room on the left, or create one.',
         roomPlaceholder: 'Say something as yourself…',
@@ -916,6 +926,18 @@ window.__ModuleLoader__.load({
 .am-modal{width:100%;max-width:340px;flex:none;margin:auto;box-sizing:border-box;padding:16px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);box-shadow:0 16px 40px rgba(0,0,0,.5)}
 .am-modal-text{margin:0 0 14px;font-size:13px;line-height:1.6;color:var(--dsw-alias-label-primary);word-break:break-word}
 .am-modal-actions{display:flex;gap:8px;justify-content:flex-end}
+.am-member-modal{max-width:420px}
+.am-member-modal-head{display:flex;flex-direction:column;gap:3px;margin-bottom:12px}
+.am-member-modal-title{margin:0;font-size:14px;line-height:20px;font-weight:650;color:var(--dsw-alias-label-primary)}
+.am-member-modal-hint{margin:0;font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary)}
+.am-member-modal-list{display:flex;flex-direction:column;gap:2px;max-height:min(52vh,380px);overflow-y:auto;margin:0 -6px;padding:0 6px;scrollbar-width:thin}
+.am-member-row{display:flex;align-items:center;gap:8px;padding:8px;border-radius:8px;border:1px solid transparent;cursor:pointer;transition:background .12s ease,border-color .12s ease}
+.am-member-row:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.am-member-row.is-on{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 28%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 6%,transparent)}
+.am-member-check{width:15px;height:15px;flex:none;margin:0;accent-color:var(--dsw-alias-state-business-primary);cursor:pointer}
+.am-member-row-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
+.am-member-error{margin:10px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-danger-primary)}
+.am-root.am-modal-open .am-side,.am-root.am-modal-open .am-vaults,.am-root.am-modal-open .am-room-flow{overflow:hidden}
 /* narrow screens (phones): the panel is a two-column layout with a 264px rail,
    which leaves the main column ~90px wide at 360px and clips the tab strip.
    Below 720px the rail turns into a horizontal vault strip, the tabs wrap into
@@ -1084,6 +1106,19 @@ window.__ModuleLoader__.load({
       return typeof project?.lead === 'string' ? project.lead : ''
     }
 
+    /** Membership draft compared with the room's stored member list. `join`
+        lists agents to add, `leave` lists agents to remove; both keep the
+        order of the list they came from. Pure so the dialog can be tested
+        without a DOM or a backend call. */
+    function roomMemberDiff(current, draft) {
+      const before = Array.isArray(current) ? current : []
+      const after = Array.isArray(draft) ? draft : []
+      return {
+        join: after.filter(id => !before.includes(id)),
+        leave: before.filter(id => !after.includes(id)),
+      }
+    }
+
     /** First visible character of a name, for the little avatar circles. */
     function initialOf(name) {
       return Array.from(String(name ?? '').trim())[0] ?? '?'
@@ -1169,6 +1204,12 @@ window.__ModuleLoader__.load({
       const [roomName, setRoomName] = useState('')
       const [roomCreating, setRoomCreating] = useState(false)
       const [roomVersion, setRoomVersion] = useState(0)
+      // Member management is a draft: the chips are read-only shortcuts into a
+      // dialog, and nothing is written until the user confirms the diff.
+      const [memberOpen, setMemberOpen] = useState(false)
+      const [memberDraft, setMemberDraft] = useState([])
+      const [memberSaving, setMemberSaving] = useState(false)
+      const [memberError, setMemberError] = useState('')
       // Scroll state for the room transcript: the ref is the scroll container,
       // `roomFollow` is true while the reader sits near the bottom, and
       // `roomSeen` remembers the committed tail so an appended message can be
@@ -1244,6 +1285,38 @@ window.__ModuleLoader__.load({
         document.addEventListener('keydown', onKey)
         return () => document.removeEventListener('keydown', onKey)
       }, [confirmView, settleConfirm])
+
+      // The member dialog owns an unsaved draft: Escape, the mask and Cancel
+      // all discard it without writing. While a save is in flight closing is
+      // disabled so the request cannot outlive the dialog.
+      useEffect(() => {
+        if (!memberOpen) return undefined
+        const onKey = event => {
+          if (event.key !== 'Escape' || memberSaving) return
+          setMemberOpen(false)
+          setMemberDraft([])
+          setMemberError('')
+        }
+        document.addEventListener('keydown', onKey)
+        return () => document.removeEventListener('keydown', onKey)
+      }, [memberOpen, memberSaving])
+
+      useEffect(() => {
+        if (!memberOpen) return undefined
+        const previous = document.body.style.overflow
+        document.body.style.overflow = 'hidden'
+        return () => {
+          document.body.style.overflow = previous
+        }
+      }, [memberOpen])
+
+      // Opening another room must never carry the previous room's draft over.
+      useEffect(() => {
+        setMemberOpen(false)
+        setMemberDraft([])
+        setMemberError('')
+        setMemberSaving(false)
+      }, [roomId])
 
       useEffect(() => {
         alive.current = true
@@ -1703,12 +1776,79 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const toggleMember = async agentId => {
+      const openMemberManager = () => {
         if (!roomData?.room) return
-        const current = roomData.room.members ?? []
-        const members = current.includes(agentId) ? current.filter(item => item !== agentId) : [...current, agentId]
-        await call('room.members', { id: roomData.room.id, members })
+        setMemberDraft([...(roomData.room.members ?? [])])
+        setMemberError('')
+        setMemberOpen(true)
+      }
+
+      const closeMemberManager = useCallback(() => {
+        if (memberSaving) return
+        setMemberOpen(false)
+        setMemberDraft([])
+        setMemberError('')
+      }, [memberSaving])
+
+      const toggleMemberDraft = agentId => {
+        if (memberSaving) return
+        setMemberError('')
+        setMemberDraft(current =>
+          current.includes(agentId) ? current.filter(item => item !== agentId) : [...current, agentId],
+        )
+      }
+
+      const confirmMemberDraft = async () => {
+        if (!roomData?.room || memberSaving) return
+        const room = roomData.room
+        const diff = roomMemberDiff(room.members, memberDraft)
+        if (diff.join.length === 0 && diff.leave.length === 0) {
+          closeMemberManager()
+          return
+        }
+        setMemberSaving(true)
+        setMemberError('')
+        const failures = []
+        const applyMemberOp = async (op, member) => {
+          try {
+            const payload = await request('/op', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ op, args: { id: room.id, member } }),
+            })
+            if (payload.state) applyState(payload.state)
+          } catch (error) {
+            failures.push(`${member}: ${String(error?.message ?? error)}`)
+          }
+        }
+        for (const member of diff.join) await applyMemberOp('room.join', member)
+        for (const member of diff.leave) await applyMemberOp('room.leave', member)
+
+        // Re-read even after a partial failure so the dialog (and the room
+        // header) reflect what actually landed; the draft stays editable.
+        let refreshed = false
+        try {
+          const payload = await request('/op', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ op: 'room.read', args: { id: room.id } }),
+          })
+          if (payload.state) applyState(payload.state)
+          if (payload.value) setRoomData(payload.value)
+          refreshed = true
+        } catch {
+          /* the next poll will retry; the failure is reported below */
+        }
+        setMemberSaving(false)
         setRoomVersion(value => value + 1)
+        if (!refreshed) failures.push(t('loadFailed'))
+        if (failures.length > 0) {
+          setMemberError(`${t('manageFailed')} ${failures.join('; ')}`)
+          return
+        }
+        setMemberOpen(false)
+        setMemberDraft([])
+        setNotice(t('noticeSaved'))
       }
 
       const sessionsUi = () => (typeof props.uiWorkspace === 'function' ? props.uiWorkspace() : undefined)
@@ -3672,8 +3812,8 @@ window.__ModuleLoader__.load({
       }
 
       // Show the lead first: the badge is easier to find there, and the room
-      // member chips are ordered only for display (toggleMember still uses the
-      // room's stored member order).
+      // member chips and the member dialog share this display order. Saving
+      // still compares against the room's stored member list, never this order.
       const roomMemberVaults =
         roomLeadId === ''
           ? data.vaults
@@ -3707,6 +3847,11 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'am-head-actions' },
+                  h(
+                    'button',
+                    { className: 'am-btn am-btn-sm', 'aria-haspopup': 'dialog', onClick: openMemberManager },
+                    t('manageMembers'),
+                  ),
                   h('button', { className: 'am-btn am-btn-sm am-btn-danger', onClick: () => void deleteRoom() }, t('deleteRoom')),
                 ),
               ),
@@ -3729,9 +3874,9 @@ window.__ModuleLoader__.load({
                       {
                         key: item.id,
                         className: `am-member${joined ? ' is-in' : ''}`,
-                        title: joined ? t('roomMemberLeave') : t('roomMemberJoin'),
-                        'aria-pressed': joined ? 'true' : 'false',
-                        onClick: () => void toggleMember(item.id),
+                        title: t('manageMembers'),
+                        'aria-haspopup': 'dialog',
+                        onClick: openMemberManager,
                       },
                       h('span', { className: 'am-member-avatar', 'aria-hidden': 'true' }, initialOf(item.name)),
                       h('span', { className: 'am-member-name' }, item.name),
@@ -3832,6 +3977,77 @@ window.__ModuleLoader__.load({
             )
           : null
 
+      const memberModal =
+        memberOpen && roomData !== null
+          ? h(
+              'div',
+              {
+                className: 'am-modal-mask',
+                onMouseDown: event => {
+                  if (event.target === event.currentTarget) closeMemberManager()
+                },
+              },
+              h(
+                'div',
+                {
+                  className: 'am-modal am-member-modal',
+                  role: 'dialog',
+                  'aria-modal': 'true',
+                  'aria-label': t('manageMembers'),
+                },
+                h(
+                  'div',
+                  { className: 'am-member-modal-head' },
+                  h('h3', { className: 'am-member-modal-title' }, t('manageMembers')),
+                  h('p', { className: 'am-member-modal-hint' }, t('manageMembersHint')),
+                ),
+                h(
+                  'div',
+                  { className: 'am-member-modal-list' },
+                  roomMemberVaults.map(item => {
+                    const checked = memberDraft.includes(item.id)
+                    return h(
+                      'label',
+                      { key: item.id, className: `am-member-row${checked ? ' is-on' : ''}` },
+                      h('input', {
+                        type: 'checkbox',
+                        className: 'am-member-check',
+                        checked,
+                        disabled: memberSaving,
+                        onChange: () => toggleMemberDraft(item.id),
+                      }),
+                      h('span', { className: 'am-member-avatar', 'aria-hidden': 'true' }, initialOf(item.name)),
+                      h('span', { className: 'am-member-row-name' }, item.name),
+                      item.id === roomLeadId
+                        ? h('span', { className: 'am-room-lead', title: t('roomLead') }, t('roomLead'))
+                        : null,
+                    )
+                  }),
+                ),
+                memberError === '' ? null : h('p', { className: 'am-member-error', role: 'alert' }, memberError),
+                h(
+                  'div',
+                  { className: 'am-modal-actions' },
+                  h(
+                    'button',
+                    { className: 'am-btn am-btn-sm', disabled: memberSaving, onClick: closeMemberManager },
+                    t('manageCancel'),
+                  ),
+                  h(
+                    'button',
+                    {
+                      className: 'am-btn am-btn-sm am-btn-primary',
+                      disabled: memberSaving,
+                      'aria-busy': memberSaving ? 'true' : 'false',
+                      onClick: () => void confirmMemberDraft(),
+                    },
+                    memberSaving ? t('busy') : t('manageConfirm'),
+                  ),
+                ),
+              ),
+            )
+          : null
+
       const confirmModal = confirmView
         ? h(
             'div',
@@ -3859,7 +4075,14 @@ window.__ModuleLoader__.load({
           )
         : null
 
-      return h('div', { className: 'am-root' }, side, view === 'rooms' ? roomMain ?? roomPickMain : main, confirmModal)
+      return h(
+        'div',
+        { className: `am-root${memberOpen ? ' am-modal-open' : ''}` },
+        side,
+        view === 'rooms' ? roomMain ?? roomPickMain : main,
+        confirmModal,
+        memberModal,
+      )
     }
 
     // ── new-conversation agent picker ───────────────────────────────────────
@@ -3929,7 +4152,7 @@ window.__ModuleLoader__.load({
           { key, className: `am-btn am-btn-sm${active ? ' am-btn-primary' : ' am-btn-ghost'}`, disabled: busy !== '', onClick },
           label,
         )
-      const toggleMember = id =>
+      const toggleDraftMember = id =>
         setDraft(current => ({
           ...current,
           members: current.members.includes(id) ? current.members.filter(item => item !== id) : [...current.members, id],
@@ -4006,7 +4229,7 @@ window.__ModuleLoader__.load({
         h('span', { className: 'am-label' }, t('teamLead')),
         h('div', { className: 'am-row' }, agents.map(agent => chip(`lead-${agent.id}`, agent.name, draft.lead === agent.id, () => setDraft(current => ({ ...current, lead: agent.id }))))),
         h('span', { className: 'am-label' }, t('teamMembers')),
-        h('div', { className: 'am-row' }, agents.filter(agent => agent.id !== draft.lead).map(agent => chip(`member-${agent.id}`, agent.name, draft.members.includes(agent.id), () => toggleMember(agent.id)))),
+        h('div', { className: 'am-row' }, agents.filter(agent => agent.id !== draft.lead).map(agent => chip(`member-${agent.id}`, agent.name, draft.members.includes(agent.id), () => toggleDraftMember(agent.id)))),
         h(
           'div',
           { className: 'am-row' },
