@@ -117,7 +117,9 @@ window.__ModuleLoader__.load({
         roomName: '讨论室名称',
         roomNamePlaceholder: '例如：架构评审',
         roomMembers: '成员',
-        roomMembersHint: '点击打开成员管理',
+        roomMembersHint: '仅显示已加入成员',
+        chooseAgents: '选择智能体',
+        noRoomMembers: '暂无成员，点击右侧「选择智能体」添加',
         roomMemberJoin: '加入讨论室',
         roomMemberLeave: '移出讨论室',
         roomEmpty: '还没有发言。',
@@ -440,7 +442,9 @@ window.__ModuleLoader__.load({
         roomName: 'Room name',
         roomNamePlaceholder: 'e.g. Architecture review',
         roomMembers: 'Members',
-        roomMembersHint: 'Click to manage members',
+        roomMembersHint: 'Only joined members are shown',
+        chooseAgents: 'Choose agents',
+        noRoomMembers: 'No members yet. Use "Choose agents" to add some.',
         roomMemberJoin: 'Join the room',
         roomMemberLeave: 'Remove from the room',
         roomEmpty: 'No messages yet.',
@@ -842,21 +846,22 @@ window.__ModuleLoader__.load({
 .am-room-stats{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .am-room-stat{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 45%,transparent);font-size:11.5px;line-height:18px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
 .am-room-stat.is-team{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 35%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 8%,transparent);color:var(--dsw-alias-state-business-primary)}
-.am-room-members{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;padding:10px 26px;border-bottom:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 25%,transparent)}
-.am-room-members-label{display:flex;flex-direction:column;gap:1px;flex:none;padding-top:3px}
+.am-room-members{display:flex;flex-direction:column;align-items:stretch;gap:8px;padding:10px 26px;border-bottom:1px solid var(--dsw-alias-border-l1);background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 25%,transparent)}
+.am-room-members-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;width:100%}
+.am-room-members-label{display:flex;flex-direction:column;flex:1;min-width:0;gap:1px;padding-top:3px}
 .am-room-members-title{font-size:11px;line-height:16px;font-weight:650;color:var(--dsw-alias-label-secondary)}
 .am-room-members-hint{font-size:10px;line-height:15px;color:var(--dsw-alias-label-tertiary)}
+.am-choose-agents{flex:none}
 .am-members-list{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.am-members-empty{padding:2px 0;font-size:11.5px;line-height:17px;color:var(--dsw-alias-label-tertiary)}
 .am-member{display:inline-flex;align-items:center;gap:6px;padding:3px 10px 3px 4px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11.5px;font-weight:600;cursor:pointer;transition:border-color .14s ease,background .14s ease,color .14s ease}
 .am-member:hover{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l2)}
 .am-member:focus-visible{outline:2px solid color-mix(in srgb,var(--dsw-alias-state-business-primary) 55%,transparent);outline-offset:1px}
 .am-member-avatar{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;flex:none;border-radius:50%;background:color-mix(in srgb,var(--dsw-alias-label-tertiary) 14%,transparent);color:var(--dsw-alias-label-secondary);font-size:10px;font-weight:700;line-height:1}
 .am-member-name{max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.am-member-mark{font-size:10px;line-height:1;opacity:.7}
 .am-room-lead{display:inline-flex;align-items:center;flex:none;padding:0 5px;border-radius:4px;border:1px solid color-mix(in srgb,var(--dsw-alias-state-business-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 12%,transparent);color:var(--dsw-alias-state-business-primary);font-size:9.5px;line-height:14px;font-weight:700;letter-spacing:.02em}
 .am-member.is-in{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 12%,transparent);color:var(--dsw-alias-state-success-primary)}
 .am-member.is-in .am-member-avatar{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 22%,transparent);color:var(--dsw-alias-state-success-primary)}
-.am-member.is-in .am-member-mark{opacity:1}
 .am-room-flow{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:18px 26px 22px;display:flex;flex-direction:column;gap:14px;scrollbar-width:thin;scrollbar-color:var(--dsw-alias-border-l2) transparent}
 .am-room-flow::-webkit-scrollbar{width:8px}
 .am-room-flow::-webkit-scrollbar-track{background:transparent}
@@ -964,7 +969,9 @@ window.__ModuleLoader__.load({
   .am-body{padding:12px}
   .am-empty{padding:24px 12px}
   .am-room-members{padding:8px 12px;gap:6px}
-  .am-room-members-label{flex-direction:row;align-items:baseline;gap:6px;width:100%;padding-top:0}
+  .am-room-members-head{align-items:center;gap:8px}
+  .am-room-members-label{flex-direction:row;flex:1;align-items:baseline;gap:6px;width:auto;min-width:0;padding-top:0}
+  .am-choose-agents{min-height:30px}
   .am-room-flow{padding:12px 10px 16px;gap:12px}
   .am-msg{max-width:94%}
   .am-msg-avatar{width:22px;height:22px;font-size:10px}
@@ -3820,6 +3827,13 @@ window.__ModuleLoader__.load({
           : [...data.vaults].sort((left, right) =>
               left.id === roomLeadId ? -1 : right.id === roomLeadId ? 1 : 0,
             )
+      // The strip is not a picker any more: only agents already in the room are
+      // listed. "Choose agents" stays outside this filter so an empty room still
+      // has an entry point into the management dialog.
+      const joinedMemberVaults =
+        roomData === null
+          ? []
+          : roomMemberVaults.filter(item => (roomData.room.members ?? []).includes(item.id))
 
       const roomMain =
         view !== 'rooms' || roomData === null
@@ -3859,33 +3873,46 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'am-room-members' },
                 h(
-                  'span',
-                  { className: 'am-room-members-label' },
-                  h('span', { className: 'am-room-members-title' }, t('roomMembers')),
-                  h('span', { className: 'am-room-members-hint' }, t('roomMembersHint')),
+                  'div',
+                  { className: 'am-room-members-head' },
+                  h(
+                    'span',
+                    { className: 'am-room-members-label' },
+                    h('span', { className: 'am-room-members-title' }, t('roomMembers')),
+                    h('span', { className: 'am-room-members-hint' }, t('roomMembersHint')),
+                  ),
+                  h(
+                    'button',
+                    {
+                      className: 'am-btn am-btn-sm am-btn-ghost am-choose-agents',
+                      'aria-haspopup': 'dialog',
+                      onClick: openMemberManager,
+                    },
+                    `+ ${t('chooseAgents')}`,
+                  ),
                 ),
                 h(
                   'div',
                   { className: 'am-members-list' },
-                  roomMemberVaults.map(item => {
-                    const joined = roomData.room.members.includes(item.id)
-                    return h(
-                      'button',
-                      {
-                        key: item.id,
-                        className: `am-member${joined ? ' is-in' : ''}`,
-                        title: t('manageMembers'),
-                        'aria-haspopup': 'dialog',
-                        onClick: openMemberManager,
-                      },
-                      h('span', { className: 'am-member-avatar', 'aria-hidden': 'true' }, initialOf(item.name)),
-                      h('span', { className: 'am-member-name' }, item.name),
-                      item.id === roomLeadId
-                        ? h('span', { className: 'am-room-lead', title: t('roomLead') }, t('roomLead'))
-                        : null,
-                      h('span', { className: 'am-member-mark', 'aria-hidden': 'true' }, joined ? '✓' : '+'),
-                    )
-                  }),
+                  joinedMemberVaults.length === 0
+                    ? h('span', { className: 'am-members-empty' }, t('noRoomMembers'))
+                    : joinedMemberVaults.map(item =>
+                        h(
+                          'button',
+                          {
+                            key: item.id,
+                            className: 'am-member is-in',
+                            title: t('manageMembers'),
+                            'aria-haspopup': 'dialog',
+                            onClick: openMemberManager,
+                          },
+                          h('span', { className: 'am-member-avatar', 'aria-hidden': 'true' }, initialOf(item.name)),
+                          h('span', { className: 'am-member-name' }, item.name),
+                          item.id === roomLeadId
+                            ? h('span', { className: 'am-room-lead', title: t('roomLead') }, t('roomLead'))
+                            : null,
+                        ),
+                      ),
                 ),
               ),
               h(

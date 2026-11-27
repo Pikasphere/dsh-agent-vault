@@ -144,8 +144,26 @@ assert.match(raw, /ref: roomFlowRef/, 'the transcript container needs a ref so o
 assert.match(raw, /onScroll: trackRoomScroll/, 'the transcript must track whether the reader is near the bottom')
 assert.match(raw, /className: `am-msg is-\$\{kind\}`/, 'message bubbles must be classified as self / agent / other')
 
+// 9. The member strip is read-only: only agents already in the room are listed,
+//    and an empty room still keeps the "Choose agents" entry point above the
+//    list. The old +/✓ chip for non-members must not come back.
+const joinedSource = raw.match(/const joinedMemberVaults =\s*roomData === null[\s\S]*?\.includes\(item\.id\)\)/)
+assert.ok(joinedSource, 'client.js must filter roomMemberVaults down to joinedMemberVaults')
+assert.match(raw, /joinedMemberVaults\.map\(item =>/, 'the member strip must render joinedMemberVaults, not every vault')
+assert.doesNotMatch(raw, /joined \? '✓' : '\+'/, 'the old "non-member shows +" chip logic must be gone')
+assert.match(raw, /className: 'am-room-members-head'/, 'the member label row needs a head wrapper for the right-aligned entry')
+assert.match(raw, /className: 'am-btn am-btn-sm am-btn-ghost am-choose-agents'[\s\S]{0,160}t\('chooseAgents'\)/, 'the Choose agents button must stay outside the member list condition')
+assert.match(raw, /className: 'am-members-empty'[\s\S]{0,80}t\('noRoomMembers'\)/, 'an empty room must show the no-members hint')
+
+for (const key of ['chooseAgents', 'noRoomMembers']) {
+  const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
+  assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
+}
+assert.ok(keys.size >= 288, `expected at least 288 locale keys after adding chooseAgents/noRoomMembers, found ${keys.size}`)
+
 console.log(`client guard: ${keys.size} locale keys, no window.confirm()`)
 console.log('room scroll: open/append decision, follow threshold, poll dedupe covered')
 console.log('rooms entry + team lead: navRooms/roomLead keys, agent-rooms slot, roomLeadOf covered')
 console.log('member dialog: manageMembers keys, roomMemberDiff, confirm-only writes covered')
+console.log('member strip: joined-only list, chooseAgents/noRoomMembers covered')
 console.log('ALL CLIENT TESTS PASSED')
