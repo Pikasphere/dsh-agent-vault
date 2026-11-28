@@ -50,5 +50,37 @@ assert.equal(store.memoryLimit, 4000)
 store.writeMemory({ id: legacy.id, content: 'y'.repeat(3000) })
 assert.equal(store.state().vaults.find(item => item.id === legacy.id).memoryChars, 3000)
 
+// An empty registry cannot migrate (legacy folders are named after agents), but
+// it must not mark the directory done either: once agents.json is restored the
+// first read has to retry and fold the legacy folder.
+{
+  const retryScratch = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-memory-migrate-retry-'))
+  const retryKb = path.join(retryScratch, 'kb')
+  const retryMem = path.join(retryScratch, 'mem')
+  fs.mkdirSync(path.join(retryKb, 'legacy-0001'), { recursive: true })
+  fs.writeFileSync(
+    path.join(retryKb, 'legacy-0001', 'late.md'),
+    '---\ntitle: Late\nagent: \ncreated: 2026-01-01T00:00:00.000Z\nupdated: 2026-01-01T00:00:00.000Z\n---\nlate body\n',
+    'utf8',
+  )
+  const retryStore = createStore({ rootDir: retryMem, knowledgeDir: retryKb })
+  assert.equal(retryStore.state().knowledgeCount, 0)
+  assert.equal(fs.existsSync(path.join(retryKb, 'legacy-0001', 'late.md')), true, 'nothing migrated while the registry is empty')
+
+  fs.mkdirSync(retryMem, { recursive: true })
+  fs.writeFileSync(
+    path.join(retryMem, 'agents.json'),
+    JSON.stringify({
+      version: 1,
+      agents: [{ id: 'legacy-0001', name: 'Late', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', memoryUpdatedAt: '' }],
+    }, null, 2),
+    'utf8',
+  )
+  assert.equal(retryStore.state().knowledgeCount, 1, 'the retry migrates once the registry is back')
+  assert.equal(fs.existsSync(path.join(retryKb, 'legacy-0001')), false, 'the legacy folder is folded away')
+  assert.equal(retryStore.readKnowledge({ entry: 'late' }).agent, 'legacy-0001')
+  fs.rmSync(retryScratch, { recursive: true, force: true })
+}
+
 fs.rmSync(scratch, { recursive: true, force: true })
 console.log('ALL MIGRATION TESTS PASSED')

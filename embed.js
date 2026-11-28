@@ -109,12 +109,26 @@ export function createEmbedder({ modelDir, modelFile = 'onnx/model_quantized.onn
   const vocab = loadVocab(modelDir);
   const ort = require('onnxruntime-node');
   let session = null;
+  let sessionPromise = null;
   let dim = 0;
 
   async function load() {
     if (session) return session;
-    session = await ort.InferenceSession.create(modelPath, { intraOpNumThreads: threads, interOpNumThreads: 1 });
-    return session;
+    // Concurrent first calls must share one InferenceSession: checking `session`
+    // after the await let two callers each build one (V4-B2). A failed create
+    // clears the promise so a later call can retry instead of caching the error.
+    if (sessionPromise === null) {
+      sessionPromise = ort.InferenceSession.create(modelPath, { intraOpNumThreads: threads, interOpNumThreads: 1 })
+        .then((created) => {
+          session = created;
+          return created;
+        })
+        .catch((error) => {
+          sessionPromise = null;
+          throw error;
+        });
+    }
+    return sessionPromise;
   }
 
   async function embedBatch(texts) {

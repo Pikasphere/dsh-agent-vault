@@ -127,6 +127,7 @@ assert.deepEqual(roomMemberDiff(['a'], ['a', 'b']), { join: ['b'], leave: [] }, 
 assert.deepEqual(roomMemberDiff(['a', 'b'], ['a']), { join: [], leave: ['b'] }, 'an unticked agent is a leave')
 assert.deepEqual(roomMemberDiff(['a', 'b'], ['b', 'a']), { join: [], leave: [] }, 'reordering the draft is not a membership change')
 assert.deepEqual(roomMemberDiff(undefined, ['a']), { join: ['a'], leave: [] }, 'a missing member list means nobody is in the room')
+assert.deepEqual(roomMemberDiff(['a'], ['a']), { join: [], leave: [] }, 'a member who joined after the opening snapshot must not be removed')
 
 for (const key of ['manageMembers', 'manageMembersHint', 'manageConfirm', 'manageCancel', 'manageFailed']) {
   const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
@@ -159,7 +160,115 @@ for (const key of ['chooseAgents', 'noRoomMembers']) {
   const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
   assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
 }
-assert.ok(keys.size >= 288, `expected at least 288 locale keys after adding chooseAgents/noRoomMembers, found ${keys.size}`)
+assert.ok(keys.size >= 289, `expected at least 289 locale keys after adding labelSep, found ${keys.size}`)
+
+// 10. The member dialog must diff against the snapshot taken when it opened,
+// not the live room.members: a member who joins elsewhere while the dialog is
+// open is absent from both snapshot and draft, so Confirm must not remove them.
+assert.match(raw, /const \[memberBase, setMemberBase\] = useState\(\[\]\)/, 'the member dialog needs a base snapshot state')
+assert.match(raw, /setMemberBase\(members\)/, 'opening the member dialog must snapshot the current members')
+assert.match(raw, /roomMemberDiff\(memberBase, memberDraft\)/, 'Confirm must diff against the opening snapshot, not live room.members')
+assert.doesNotMatch(raw, /roomMemberDiff\(room\.members, memberDraft\)/, 'Confirm must not use live room.members as the diff base')
+
+// 11. B-36: label punctuation belongs to the locale dictionary. The seven
+// `${t('label')}：` sites made English render "Teams：…"; `labelSep` fixes it.
+const labelSepUses = raw.match(/t\('labelSep'\)/g) ?? []
+assert.equal(labelSepUses.length, 8, `expected 8 labelSep interpolations across the 7 punctuation sites, found ${labelSepUses.length}`)
+for (const key of ['labelSep']) {
+  const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
+  assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
+}
+assert.match(raw, /labelSep: '：'/, 'the Chinese separator must be a full-width colon')
+assert.match(raw, /labelSep: ': '/, 'the English separator must be a colon followed by a space')
+const hardcodedLabelColonLines = raw.split('\n').filter(line => line.includes('：') && /\bt\('/.test(line))
+assert.deepEqual(hardcodedLabelColonLines, [], 'interpolated labels must use labelSep, not a hardcoded full-width colon')
+
+// 12. B-37/C4: session ids entering a CSS selector are whitelisted, and the
+// HTML escape helper covers single quotes too (defense in depth; attributes are
+// currently double-quoted, so this is not an exploit today).
+const cssSessionIdSource = raw.match(/function cssSessionId\(value\) \{[\s\S]*?\n    \}/)
+assert.ok(cssSessionIdSource, 'client.js must define cssSessionId() for the hidden-session stylesheet')
+const cssSessionId = new Function(`${cssSessionIdSource[0]}; return cssSessionId`)()
+assert.equal(cssSessionId('abc-123_DEF:ghi'), 'abc-123_DEF:ghi', 'UUID-shaped ids must pass the whitelist')
+assert.equal(cssSessionId('a"b'), '', 'a quote must not reach style.textContent')
+assert.equal(cssSessionId('a b'), '', 'whitespace must not reach style.textContent')
+assert.equal(cssSessionId('a]b'), '', 'a bracket must not reach style.textContent')
+assert.equal(cssSessionId(null), '', 'a missing id must not turn into a selector')
+
+const escapeSource = raw.match(/function escape\(value\) \{[\s\S]*?\n    \}/)
+assert.ok(escapeSource, 'client.js must define the escape() helper')
+const escapeHtml = new Function(`${escapeSource[0]}; return escape`)()
+assert.equal(escapeHtml("'"), '&#39;', 'single quotes must be escaped')
+assert.equal(escapeHtml('"'), '&quot;', 'double quotes must stay escaped')
+assert.equal(escapeHtml('<&>'), '&lt;&amp;&gt;', 'HTML punctuation must stay escaped')
+
+// 13. B-33/C1: the 5s sync may not overlap itself, and repeated failures use
+// the same backoff curve for diagnostics instead of writing every 5 seconds.
+assert.match(raw, /if \(syncing\) return/, 'sync() must return while another round is in flight')
+assert.match(raw, /finally \{\s*syncing = false\s*\}/, 'sync() must release its in-flight guard in finally')
+assert.match(raw, /diagDelayMs\(syncFailures\)/, 'sync failures must go through the diagnostic backoff')
+const diagDelaySource = raw.match(/function diagDelayMs\(failures\) \{[\s\S]*?\n    \}/)
+assert.ok(diagDelaySource, 'client.js must define diagDelayMs() for diagnostic backoff')
+const diagDelayMs = new Function(`${diagDelaySource[0]}; return diagDelayMs`)()
+assert.equal(diagDelayMs(1), 5000, 'the first diagnostic may fire after one interval')
+assert.equal(diagDelayMs(2), 10000, 'the second failure doubles the wait')
+assert.equal(diagDelayMs(3), 20000, 'the third failure doubles again')
+assert.equal(diagDelayMs(99), 300000, 'the backoff is capped at five minutes')
+
+// 14. B-34: focus restore across an innerHTML rebuild. The key uses a JSON
+// tuple, so a session row inside an agent block and one inside a project block
+// cannot collide; the fake DOM below covers session, agent and project rows.
+const focusKeySource = raw.match(/function focusKeyOf\(el\) \{[\s\S]*?\n    \}/)
+assert.ok(focusKeySource, 'client.js must define focusKeyOf() for list rebuilds')
+const restoreFocusSource = raw.match(/function restoreFocus\(root, key\) \{[\s\S]*?\n    \}/)
+assert.ok(restoreFocusSource, 'client.js must define restoreFocus() for list rebuilds')
+const focusKeyOf = new Function(`${focusKeySource[0]}; return focusKeyOf`)()
+const restoreFocus = new Function(`${focusKeySource[0]}\n${restoreFocusSource[0]}; return restoreFocus`)()
+let focused = null
+const fakeElement = (attrs, parent = null) => {
+  const el = {
+    attrs,
+    parent,
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null
+    },
+    closest(selector) {
+      const names = selector
+        .split(',')
+        .map(part => part.trim().match(/^\[(data-[a-z]+)\]$/)?.[1])
+        .filter(Boolean)
+      let current = el
+      while (current !== null) {
+        if (names.some(name => Object.prototype.hasOwnProperty.call(current.attrs ?? {}, name))) return current
+        current = current.parent
+      }
+      return null
+    },
+    focus() {
+      focused = el
+    },
+  }
+  return el
+}
+const agentEl = fakeElement({ 'data-agent': 'a1' })
+const sessionEl = fakeElement({ 'data-action': 'open', 'data-session': 's1' }, agentEl)
+const agentToggleEl = fakeElement({ 'data-action': 'toggle-agent' }, agentEl)
+const projectEl = fakeElement({ 'data-project': 'p1' })
+const projectHeadEl = fakeElement({ 'data-action': 'toggle-project', 'data-project': 'p1' }, projectEl)
+assert.deepEqual(JSON.parse(focusKeyOf(sessionEl)), ['open', 's1', 'a1', ''], 'a session row must keep its agent block identity')
+assert.deepEqual(JSON.parse(focusKeyOf(agentToggleEl)), ['toggle-agent', '', 'a1', ''], 'an agent toggle must keep its agent identity')
+assert.deepEqual(JSON.parse(focusKeyOf(projectHeadEl)), ['toggle-project', '', '', 'p1'], 'a project header must keep its project identity')
+assert.equal(focusKeyOf(null), '', 'no active element has no focus key')
+assert.equal(restoreFocus({ querySelectorAll: () => [sessionEl] }, focusKeyOf(sessionEl)), true, 'the rebuilt list must restore the matching row')
+assert.equal(focused, sessionEl, 'restoreFocus must call focus() on the matching row')
+assert.equal(restoreFocus({ querySelectorAll: () => [sessionEl] }, focusKeyOf(agentToggleEl)), false, 'a missing row must not throw or focus the wrong node')
+assert.equal(restoreFocus({ querySelectorAll: () => [] }, 'not-json'), false, 'an invalid key must be ignored')
+
+// 15. The sidebar 5s sync rebuilds two lists; both must capture focus before
+// the innerHTML write and restore it afterwards.
+assert.match(raw, /const focusKey = focusKeyOf\(document\.activeElement\)/, 'both sidebar lists must capture the active row before rebuilding')
+assert.equal((raw.match(/restoreFocus\(list, focusKey\)/g) ?? []).length, 3, 'agent-empty, agent and team list rebuild paths must restore focus')
+
 
 // 9. The sidebar team block is rebuilt by an imperative 5s sync, outside React.
 //    Two regressions used to reset its scroll: the mount anchor became one of
@@ -205,5 +314,6 @@ console.log('room scroll: open/append decision, follow threshold, poll dedupe co
 console.log('rooms entry + team lead: navRooms/roomLead keys, agent-rooms slot, roomLeadOf covered')
 console.log('member dialog: manageMembers keys, roomMemberDiff, confirm-only writes covered')
 console.log('member strip: joined-only list, chooseAgents/noRoomMembers covered')
+console.log('batch-4: member base snapshot, labelSep, cssSessionId, focus restore, sync guard, diag backoff covered')
 console.log('sidebar scroll: stable anchor, both list offsets captured and restored')
 console.log('ALL CLIENT TESTS PASSED')

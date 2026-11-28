@@ -7,7 +7,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
-import { decompressFrames } from './zstd-frames.mjs'
+
+import { readFrameParts } from './zstd-frames.mjs'
+import { assertSessionId, isSafeSessionId, safeChild } from './safe-path.js'
 
 export const SESSION_FILE = 'session.v4.jsonl.zstd'
 export const MAX_CHARS = 12000
@@ -17,6 +19,20 @@ const HEAD_CHARS = 2000
 // on every turn) re-embeds all of its rows. 1200 keeps one turn's re-embed to
 // ~3 rows instead of ~18, while still being a readable snippet.
 const CHUNK_CHARS = 1200
+
+/**
+ * Decompression bounds. Measured on this vault: the largest session is 13.2 MB
+ * compressed and 41.1 MB decompressed (22 515 records), so the transcript layer
+ * runs a 48 MB ceiling — below any plausible bomb, above every real session
+ * here. `zstd-frames` keeps the 32 MB generic default; this module raises it
+ * because truncating the tail of a real conversation would cost recall. The
+ * file ceiling stops us from reading a hostile file at all.
+ */
+export const MAX_FILE_BYTES = 64 * 1024 * 1024
+export const MAX_DECOMPRESSED_BYTES = 48 * 1024 * 1024
+/** Bounded parse cache: sessions are big, so keep a handful and a total budget. */
+const CACHE_SESSIONS = 6
+const CACHE_CHARS = 24_000_000
 
 const SECRETS = [
   [/\bsk-[A-Za-z0-9]{16,}\b/g, '[redacted-key]'],
@@ -36,23 +52,69 @@ export function redact(text) {
   return out
 }
 
-function frameText(file) {
-  return decompressFrames(fs.readFileSync(file), buffer => zstdDecompressSync(buffer)).toString('utf8')
+function statOf(file) {
+  try {
+    const stat = fs.statSync(file)
+    return { size: stat.size, mtimeMs: stat.mtimeMs }
+  } catch {
+    return null
+  }
 }
 
-/** Read one record list; tolerates truncated tails from a session that is still being written. */
-export function readRecords(file) {
-  const lines = frameText(file).split('\n')
+/**
+ * Read one session file with the decompression ceiling enforced per frame.
+ * Returns the records plus everything a caller needs to report a partial read:
+ * `truncated` + `reason` + `tail` (source bytes left) + `badLines`.
+ */
+export function readDetailed(file, options = {}) {
+  const maxFileBytes = Number(options.maxFileBytes ?? MAX_FILE_BYTES)
+  const maxOutputLength = Number(options.maxOutputLength ?? MAX_DECOMPRESSED_BYTES)
+  const stat = statOf(file)
+  if (stat === null) {
+    return { records: [], truncated: false, reason: 'missing', frames: 0, bytes: 0, tail: 0, badLines: 0, textLength: 0 }
+  }
+  if (Number.isFinite(maxFileBytes) && maxFileBytes > 0 && stat.size > maxFileBytes) {
+    return { records: [], truncated: true, reason: 'file-too-large', frames: 0, bytes: 0, tail: stat.size, badLines: 0, textLength: 0 }
+  }
+  let buf
+  try {
+    buf = fs.readFileSync(file)
+  } catch {
+    return { records: [], truncated: true, reason: 'read-error', frames: 0, bytes: 0, tail: stat.size, badLines: 0, textLength: 0 }
+  }
+  const detail = readFrameParts(
+    buf,
+    (chunk, limit) => zstdDecompressSync(chunk, { maxOutputLength: limit }),
+    { maxOutputLength },
+  )
+  const text = detail.output.toString('utf8')
   const records = []
-  for (const line of lines) {
+  let badLines = 0
+  for (const line of text.split('\n')) {
     if (line.trim() === '') continue
     try {
       records.push(JSON.parse(line))
     } catch {
-      // torn tail while the host appends — ignore just that record
+      // The host appends while we read: a torn tail is expected, a damaged
+      // middle is not — both are counted so the caller can say so.
+      badLines += 1
     }
   }
-  return records
+  return {
+    records,
+    truncated: detail.truncated,
+    reason: detail.reason,
+    frames: detail.frames,
+    bytes: detail.bytes,
+    tail: detail.tail,
+    badLines,
+    textLength: text.length,
+  }
+}
+
+/** Read one record list; tolerates truncated tails from a session that is still being written. */
+export function readRecords(file, options = {}) {
+  return readDetailed(file, options).records
 }
 
 function messageText(content) {
@@ -64,26 +126,10 @@ function messageText(content) {
     .join('\n')
 }
 
-function extract(records, sessionId) {
-  let cwd = ''
-  let title = ''
-  let at = ''
-  let toolCalls = 0
+/** User/assistant messages of one record list, already redacted and noise-free. */
+function messagesFrom(records) {
   const messages = []
   for (const record of records) {
-    const time = typeof record.time === 'number' ? record.time : 0
-    if (record.type === 'session') {
-      cwd = typeof record.data?.cwd === 'string' ? record.data.cwd : record.cwd ?? ''
-      continue
-    }
-    if (record.type === 'session/title') {
-      if (record.data?.title) title = String(record.data.title)
-      continue
-    }
-    if (record.type === 'tool/call') {
-      toolCalls += 1
-      continue
-    }
     let role = ''
     let text = ''
     if (record.type === 'user/message') {
@@ -96,15 +142,44 @@ function extract(records, sessionId) {
       continue
     }
     if (text === '') continue
-    if (time) at = time
-    messages.push({ seq: typeof record.seq === 'number' ? record.seq : 0, role, at: time ? new Date(time).toISOString() : '', text: redact(text) })
+    const time = typeof record.time === 'number' ? record.time : 0
+    messages.push({
+      seq: typeof record.seq === 'number' ? record.seq : 0,
+      role,
+      at: time ? new Date(time).toISOString() : '',
+      text: redact(text),
+    })
+  }
+  return messages
+}
+
+function extract(records, sessionId, detail, messages = messagesFrom(records)) {
+  let cwd = ''
+  let title = ''
+  let at = ''
+  let toolCalls = 0
+  for (const record of records) {
+    if (record.type === 'session') {
+      cwd = typeof record.data?.cwd === 'string' ? record.data.cwd : record.cwd ?? ''
+      continue
+    }
+    if (record.type === 'session/title') {
+      if (record.data?.title) title = String(record.data.title)
+      continue
+    }
+    if (record.type === 'tool/call') toolCalls += 1
+  }
+  // The timestamp of a conversation is its last text-bearing message, not the
+  // last record (a title/compaction event arrives after the final message).
+  if (messages.length > 0 && messages[messages.length - 1].at !== '') {
+    at = Date.parse(messages[messages.length - 1].at)
   }
   const kept = trimMessages(messages)
   const lines = kept.messages.map(message => `${message.role === 'user' ? '用户' : '助手'}：${message.text}`)
   let body = lines.join('\n')
   if (kept.truncated) body = `${lines.slice(0, kept.headCount).join('\n')}\n……\n${lines.slice(kept.headCount).join('\n')}`
   const firstUser = lines.find(line => line.startsWith('用户：')) ?? ''
-  return {
+  const entry = {
     sessionId,
     cwd,
     title: title || firstUser.slice(0, 60).replace(/^用户：/, '') || sessionId,
@@ -112,8 +187,16 @@ function extract(records, sessionId) {
     text: body,
     toolCalls,
     messages: kept.messages,
+    // `truncated` is the character-budget trim; `readTruncated` is the file
+    // itself: a torn/garbage frame, a cap hit, or a file too large to read.
     truncated: kept.truncated,
+    readTruncated: detail?.truncated === true,
+    readIssue: detail?.reason ?? '',
+    droppedBytes: detail?.tail ?? 0,
+    badLines: detail?.badLines ?? 0,
+    frames: detail?.frames ?? 0,
   }
+  return entry
 }
 
 /**
@@ -146,12 +229,32 @@ function trimMessages(messages) {
   return { messages: [...head, ...tail], truncated: true, headCount: head.length }
 }
 
+function claimOwner(map, sessionId, agentId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return
+  if (typeof agentId !== 'string' || agentId === '') return
+  if (!map.has(sessionId)) map.set(sessionId, new Set())
+  map.get(sessionId).add(agentId)
+}
+
 /**
- * @param {{rootDir: string, store: {listBindings: () => {sessionId: string}[]}, sessionsRoot?: string}} options
+ * @param {{rootDir: string, store: {listBindings: () => {sessionId: string}[]},
+ *          sessionsRoot?: string, exclude?: Function,
+ *          maxFileBytes?: number, maxOutputLength?: number,
+ *          maxCachedSessions?: number, maxCachedChars?: number,
+ *          warn?: (sessionId: string, issue: string, detail: object) => void}} options
  */
-export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
+export function createTranscripts({
+  rootDir,
+  store,
+  sessionsRoot,
+  exclude,
+  maxFileBytes = MAX_FILE_BYTES,
+  maxOutputLength = MAX_DECOMPRESSED_BYTES,
+  maxCachedSessions = CACHE_SESSIONS,
+  maxCachedChars = CACHE_CHARS,
+  warn,
+} = {}) {
   const dir = typeof sessionsRoot === 'string' && sessionsRoot !== '' ? sessionsRoot : path.join(os.homedir(), '.dsh', 'sessions')
-  const cache = new Map()
   const excluded = () => {
     let list = []
     try {
@@ -161,108 +264,190 @@ export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
     }
     return new Set(Array.isArray(list) ? list.filter(item => typeof item === 'string' && item !== '') : [])
   }
-
-  /**
-   * Sessions the vault already knows, with the agents that own them: a session
-   * enters an agent's recall only when that agent checkpointed or was bound to it.
-   */
-  function owners() {
-    const map = new Map()
-    const claim = (sessionId, agentId) => {
-      if (typeof sessionId !== 'string' || sessionId === '') return
-      if (typeof agentId !== 'string' || agentId === '') return
-      if (!map.has(sessionId)) map.set(sessionId, new Set())
-      map.get(sessionId).add(agentId)
+  const warnSink = typeof warn === 'function' ? warn : null
+  const warned = new Set()
+  const warnOnce = (sessionId, stamp, detail) => {
+    if (warnSink === null) return
+    const key = `${sessionId}:${stamp}`
+    if (warned.has(key)) return
+    warned.add(key)
+    if (warned.size > 200) warned.delete(warned.values().next().value)
+    try {
+      warnSink(sessionId, detail.reason || 'truncated', detail)
+    } catch {
+      /* a reporting callback must not break the read path */
     }
+  }
+
+  // ── owner discovery: read the journal/checkpoint files only when one changes ──
+  let ownersCache = { stamp: null, map: new Map() }
+  function ownerFiles() {
+    const files = []
+    const parts = []
     for (const sub of ['journal', 'checkpoints']) {
       const target = path.join(rootDir, sub)
-      let names = []
+      let rows = []
       try {
-        names = fs.readdirSync(target).filter(name => name.endsWith('.jsonl'))
+        rows = fs.readdirSync(target, { withFileTypes: true }).filter(row => row.isFile() && row.name.endsWith('.jsonl'))
       } catch {
+        parts.push(`${sub}:-`)
         continue
       }
-      for (const name of names) {
-        const owner = name.replace(/\.jsonl$/, '')
+      for (const row of rows) {
+        const file = path.join(target, row.name)
+        const stat = statOf(file)
+        parts.push(`${sub}/${row.name}:${stat ? `${stat.size}:${stat.mtimeMs}` : '-'}`)
+        if (stat !== null) files.push({ owner: row.name.replace(/\.jsonl$/, ''), file })
+      }
+    }
+    return { stamp: parts.join('|'), files }
+  }
+  function owners() {
+    const { stamp, files } = ownerFiles()
+    if (stamp !== ownersCache.stamp) {
+      const map = new Map()
+      for (const { owner, file } of files) {
         let raw = ''
         try {
-          raw = fs.readFileSync(path.join(target, name), 'utf8')
+          raw = fs.readFileSync(file, 'utf8')
         } catch {
           continue
         }
         for (const line of raw.split('\n')) {
           if (line.trim() === '') continue
           try {
-            claim(JSON.parse(line)?.meta?.sessionId, owner)
+            claimOwner(map, JSON.parse(line)?.meta?.sessionId, owner)
           } catch {
             // ignore a broken line
           }
         }
       }
+      ownersCache = { stamp, map }
     }
-    for (const binding of store.listBindings()) claim(binding?.sessionId, binding?.agentId)
-    return map
+    // Bindings change without touching the files, so merge them on every call.
+    const merged = new Map([...ownersCache.map].map(([sessionId, agents]) => [sessionId, new Set(agents)]))
+    for (const binding of store.listBindings()) claimOwner(merged, binding?.sessionId, binding?.agentId)
+    return merged
   }
-
   function known() {
     return new Set(owners().keys())
   }
 
-  function locate(sessionId) {
+  // ── session id → file: one directory walk per change, not per lookup ───────
+  let locateCache = { stamp: null, map: new Map() }
+  function sessionsListing() {
     let workspaces = []
     try {
-      workspaces = fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory())
+      workspaces = fs.readdirSync(dir, { withFileTypes: true }).filter(row => row.isDirectory())
+    } catch {
+      return { stamp: 'missing', workspaces: [] }
+    }
+    const parts = []
+    for (const workspace of workspaces) {
+      const stat = statOf(path.join(dir, workspace.name))
+      parts.push(`${workspace.name}:${stat ? stat.mtimeMs : '-'}`)
+    }
+    return { stamp: parts.join('|'), workspaces: workspaces.map(row => row.name) }
+  }
+  function locateMap() {
+    const { stamp, workspaces } = sessionsListing()
+    if (stamp === locateCache.stamp) return locateCache.map
+    const map = new Map()
+    for (const workspace of workspaces) {
+      let rows = []
+      try {
+        rows = fs.readdirSync(path.join(dir, workspace), { withFileTypes: true }).filter(row => row.isDirectory())
+      } catch {
+        continue
+      }
+      for (const row of rows) {
+        if (!isSafeSessionId(row.name)) continue
+        let file
+        try {
+          file = safeChild(dir, workspace, row.name, SESSION_FILE)
+        } catch {
+          continue
+        }
+        if (fs.existsSync(file)) map.set(row.name, file)
+      }
+    }
+    locateCache = { stamp, map }
+    return map
+  }
+  /** Unknown/invalid ids resolve to '' — never to a path outside `dir`. */
+  function locate(sessionId) {
+    let key
+    try {
+      key = assertSessionId(sessionId)
     } catch {
       return ''
     }
-    for (const workspace of workspaces) {
-      const file = path.join(dir, workspace.name, sessionId, SESSION_FILE)
-      if (fs.existsSync(file)) return file
-    }
-    return ''
+    return locateMap().get(key) ?? ''
   }
 
-  /** Full message list, cached on the same stamp the trimmed entry uses. */
-  const allCache = new Map()
-  function allOf(sessionId) {
-    const file = locate(sessionId)
-    if (file === '') return []
-    let stamp = ''
-    try {
-      const stat = fs.statSync(file)
-      stamp = `${stat.size}:${stat.mtimeMs}`
-    } catch {
-      return []
-    }
-    const cached = allCache.get(sessionId)
-    if (cached !== undefined && cached.stamp === stamp) return cached.messages
-    const messages = all(sessionId)
-    allCache.set(sessionId, { stamp, messages })
-    return messages
+  // ── one bounded parse cache: entry and messages come from the same read ────
+  const parseCache = new Map()
+  let parseChars = 0
+  function dropRow(sessionId) {
+    const row = parseCache.get(sessionId)
+    if (row === undefined) return
+    parseCache.delete(sessionId)
+    parseChars -= row.chars
   }
-
-  function entryOf(sessionId) {
+  function rememberRow(sessionId, row) {
+    dropRow(sessionId)
+    parseCache.set(sessionId, row)
+    parseChars += row.chars
+    while (parseCache.size > maxCachedSessions || (parseChars > maxCachedChars && parseCache.size > 1)) {
+      dropRow(parseCache.keys().next().value)
+    }
+  }
+  function parse(sessionId) {
     const file = locate(sessionId)
     if (file === '') return null
-    let stat
-    try {
-      stat = fs.statSync(file)
-    } catch {
-      return null
-    }
+    const stat = statOf(file)
+    if (stat === null) return null
     const stamp = `${stat.size}:${stat.mtimeMs}`
-    const cached = cache.get(sessionId)
-    if (cached && cached.stamp === stamp) return cached.entry
+    const cached = parseCache.get(sessionId)
+    if (cached !== undefined && cached.stamp === stamp) {
+      // LRU touch: move to the tail so a hot session survives eviction.
+      parseCache.delete(sessionId)
+      parseCache.set(sessionId, cached)
+      return cached
+    }
+    const detail = readDetailed(file, { maxFileBytes, maxOutputLength })
+    const messages = messagesFrom(detail.records)
     let entry = null
     try {
-      entry = extract(readRecords(file), sessionId)
+      entry = extract(detail.records, sessionId, detail, messages)
       if (entry.text.trim() === '') entry = null
     } catch {
       entry = null
     }
-    const key = sessionId
-    cache.set(key, { stamp, entry })
-    return entry
+    const row = {
+      stamp,
+      entry,
+      messages,
+      chars: messages.reduce((sum, message) => sum + message.text.length, 0),
+      // Keep only the read verdict, not the parsed records: the records are a
+      // transient duplicate of `messages` and would double the cache footprint.
+      detail: {
+        truncated: detail.truncated,
+        reason: detail.reason,
+        tail: detail.tail,
+        badLines: detail.badLines,
+        frames: detail.frames,
+      },
+    }
+    rememberRow(sessionId, row)
+    if (detail.truncated || detail.badLines > 0) warnOnce(sessionId, stamp, detail)
+    return row
+  }
+  function entryOf(sessionId) {
+    return parse(sessionId)?.entry ?? null
+  }
+  function allOf(sessionId) {
+    return parse(sessionId)?.messages ?? []
   }
 
   /** Every readable session of this agent, with its indexed state, for the panel list. */
@@ -271,8 +456,29 @@ export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
     const out = []
     for (const [sessionId, agents] of owners()) {
       if (agentId !== '' && !agents.has(agentId)) continue
-      const entry = entryOf(sessionId)
-      if (entry === null) continue
+      const row = parse(sessionId)
+      if (row === null) continue
+      const entry = row.entry
+      if (entry === null) {
+        // A file we refused to read (too large, unreadable) still belongs in the
+        // list as "present, not readable" instead of vanishing from the panel.
+        if (row.detail?.truncated) {
+          out.push({
+            sessionId,
+            title: sessionId,
+            at: '',
+            cwd: '',
+            chars: 0,
+            toolCalls: 0,
+            included: !skip.has(sessionId),
+            truncated: true,
+            droppedBytes: row.detail.tail,
+            badLines: row.detail.badLines,
+            reason: row.detail.reason,
+          })
+        }
+        continue
+      }
       out.push({
         sessionId: entry.sessionId,
         title: entry.title,
@@ -281,6 +487,11 @@ export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
         chars: entry.text.length,
         toolCalls: entry.toolCalls,
         included: !skip.has(sessionId),
+        // A partial read is a property of the conversation, not of the search:
+        // the panel must be able to say "the tail of this file is unreadable".
+        truncated: entry.readTruncated,
+        droppedBytes: entry.droppedBytes,
+        badLines: entry.badLines,
       })
     }
     return out.sort((a, b) => String(b.at).localeCompare(String(a.at)))
@@ -288,6 +499,7 @@ export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
 
   /**
    * One session becomes several entries, one per ~6k characters of messages.
+   *
    * A single trimmed entry per session made the middle of a long conversation
    * invisible to recall (this session: 203k chars, only 5% indexed), and the
    * whole point of keeping the log is being able to search it later.
@@ -374,9 +586,9 @@ export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
     for (const [sessionId, agents] of owners()) {
       if (agentId !== '' && !agents.has(agentId)) continue
       if (skip.has(sessionId)) continue
-      const entry = entryOf(sessionId)
-      if (entry === null) continue
-      out.push(...chunkEntries(entry, allOf(sessionId)))
+      const row = parse(sessionId)
+      if (row === null || row.entry === null) continue
+      out.push(...chunkEntries(row.entry, row.messages))
     }
     return out
   }
@@ -395,10 +607,11 @@ export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
       src: 'session',
       at: entry.at,
       title: entry.title,
-      tags: [],
       text: entry.text,
       sessionId: entry.sessionId,
       cwd: entry.cwd,
+      truncated: entry.readTruncated,
+      droppedBytes: entry.droppedBytes,
     }
   }
 
@@ -407,37 +620,7 @@ export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
    * searches the whole conversation, so it cannot reuse the 12k recall excerpt.
    */
   function all(sessionId) {
-    const file = locate(sessionId)
-    if (file === '') return []
-    let records = []
-    try {
-      records = readRecords(file)
-    } catch {
-      return []
-    }
-    const messages = []
-    for (const record of records) {
-      let role = ''
-      let text = ''
-      if (record.type === 'user/message') {
-        role = 'user'
-        text = messageText(record.data?.content)
-      } else if (record.type === 'assistant/message') {
-        role = 'assistant'
-        text = messageText(record.data?.message?.content)
-      } else {
-        continue
-      }
-      if (text === '') continue
-      const time = typeof record.time === 'number' ? record.time : 0
-      messages.push({
-        seq: typeof record.seq === 'number' ? record.seq : 0,
-        role,
-        at: time ? new Date(time).toISOString() : '',
-        text: redact(text),
-      })
-    }
-    return messages
+    return allOf(sessionId)
   }
 
   /**
@@ -453,16 +636,15 @@ export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
       types: [],
       compactions: [],
       runs: [],
+      truncated: false,
+      droppedBytes: 0,
+      badLines: 0,
       stats: { attempts: 0, ok: 0, failed: 0, refused: 0, prunedCount: 0, prunedTokens: 0, prunedMax: 0, summaryChars: 0, peakRequestTokens: 0 },
     }
     const file = locate(sessionId)
     if (file === '') return empty
-    let records = []
-    try {
-      records = readRecords(file)
-    } catch {
-      return empty
-    }
+    const detail = readDetailed(file, { maxFileBytes, maxOutputLength })
+    const records = detail.records
     const counts = new Map()
     const compactions = []
     const runs = new Map()
@@ -530,8 +712,32 @@ export function createTranscripts({ rootDir, store, sessionsRoot, exclude }) {
     const types = [...counts.entries()]
       .map(([type, count]) => ({ type, count }))
       .sort((a, b) => b.count - a.count)
-    return { sessionId, available: true, records: records.length, types, compactions, runs: ordered, stats }
+    return {
+      sessionId,
+      available: true,
+      records: records.length,
+      types,
+      compactions,
+      runs: ordered,
+      stats,
+      truncated: detail.truncated,
+      droppedBytes: detail.tail,
+      badLines: detail.badLines,
+    }
   }
 
-  return { root: dir, known, owners, entries, list, messagesOf, all, ledger, get, read: entryOf }
+  return {
+    root: dir,
+    known,
+    owners,
+    entries,
+    list,
+    messagesOf,
+    all,
+    ledger,
+    get,
+    read: entryOf,
+    /** Cache bound (sessions/chars) for tests and the diagnostics panel. */
+    cacheStats: () => ({ sessions: parseCache.size, chars: parseChars }),
+  }
 }

@@ -27,11 +27,12 @@ function harness(options = {}) {
   const nodes = []
   const events = new Map()
   const totalNodes = options.nodes ?? 40
+  const nodeChars = options.nodeChars ?? 200
   for (let index = 1; index <= totalNodes; index += 1) {
     const seq = index
     nodes.push(seq)
     const isToolResult = options.toolResults !== false && index % 5 === 0
-    const body = [{ type: 'text', text: 'x'.repeat(200) }]
+    const body = [{ type: 'text', text: 'x'.repeat(nodeChars) }]
     events.set(
       seq,
       isToolResult
@@ -40,10 +41,16 @@ function harness(options = {}) {
     )
   }
   const appended = []
+  const removals = []
+  let appendFailures = options.appendThrows === true ? Number.POSITIVE_INFINITY : options.appendThrows === 'once' ? 1 : Number(options.appendThrows ?? 0)
   const session = {
     surface: { nodes },
     eventAt: seq => events.get(seq),
     append: (type, data, opts) => {
+      if (appendFailures > 0) {
+        appendFailures -= 1
+        throw new Error('host refused the replacement')
+      }
       appended.push({ type, data, opts })
       return { type, seq: 999, time: Date.now(), data }
     },
@@ -85,10 +92,18 @@ function harness(options = {}) {
   }
   let tokens = options.tokens ?? 0
   const writes = []
+  let writeIndex = 0
   const journals = {
     write: input => {
+      writeIndex += 1
+      if (options.journalThrowsAt === writeIndex) throw new Error('journal write failed')
       writes.push(input)
       return { id: `j-${writes.length}`, at: '2026-11-02T00:00:00.000Z', kind: 'note', title: input.title, chars: input.text.length }
+    },
+    remove: input => {
+      removals.push(input)
+      if (options.removeThrows === true) throw new Error('journal remove failed')
+      return { removed: input.entry }
     },
   }
   const sleep = createSleep({
@@ -99,6 +114,7 @@ function harness(options = {}) {
     recordError: (target, scope, error) => {
       throw new Error(`unexpected recordError ${scope}: ${error?.message ?? error}`)
     },
+    ...(options.sleep ?? {}),
   })
   return {
     sleep,
@@ -111,6 +127,7 @@ function harness(options = {}) {
     calls,
     surfaceCalls,
     writes,
+    removals,
     appended,
     nodes,
     events,
@@ -614,10 +631,165 @@ function harness(options = {}) {
   assert.equal(await h.sleep.maybeCompact({ id: 'session-a' }), null, 'a running agent is not folded')
   assert.equal(h.calls.length, 0)
   h.emitStatus({ id: 'session-a' }, 'idle')
-  // The idle handler starts the fold itself, so wait for it instead of racing it.
-  await new Promise(resolve => setTimeout(resolve, 50))
+  // The idle handler queues a debounced pass (three entry points share one
+  // timer), so wait it out instead of racing it.
+  await new Promise(resolve => setTimeout(resolve, 700))
 
   assert.equal(h.calls.length, 1, 'idle unlocks folding again')
+}
+
+// history() reads the tail only: the log grows without bound, so state() must
+// not parse the whole file on every panel poll (A-14)
+{
+  const h = harness({ settings: { enabled: false } })
+  const at = new Date().toISOString()
+  const lines = []
+  for (let index = 0; index < 3000; index += 1) {
+    lines.push(JSON.stringify({ at, sessionId: 'session-x', kind: 'skip', why: 'span', i: index }))
+  }
+  fs.mkdirSync(path.dirname(logFile), { recursive: true })
+  fs.writeFileSync(logFile, `${lines.join('\n')}\n`)
+  const rows = h.sleep.history(5)
+  assert.equal(rows.length, 5)
+  assert.equal(rows[0].i, 2995)
+  assert.equal(rows.at(-1).i, 2999)
+  assert.equal(h.sleep.state().attempts, 200, 'state() keeps the same 200-row window')
+  // A single very long line must still be found: the window doubles until it
+  // covers the row instead of silently dropping the newest entry.
+  fs.appendFileSync(logFile, `${JSON.stringify({ at, sessionId: 'session-x', kind: 'shelve', ok: true, huge: 'z'.repeat(400 * 1024) })}\n`)
+  const last = h.sleep.history(1)
+  assert.equal(last.length, 1)
+  assert.equal(last[0].kind, 'shelve')
+  assert.equal(last[0].huge.length, 400 * 1024)
+  assert.equal(last[0].huge.length, 'z'.repeat(400 * 1024).length)
+}
+
+// the log rotates instead of growing forever (A-14)
+{
+  const h = harness({ tokens: 0, settings: { enabled: true }, sleep: { rotateBytes: 2048 } })
+  fs.mkdirSync(path.dirname(logFile), { recursive: true })
+  const pad = JSON.stringify({ at: new Date().toISOString(), sessionId: 'session-old', kind: 'skip', why: 'pad', pad: 'p'.repeat(1200) })
+  fs.writeFileSync(logFile, `${pad}\n${pad}\n`)
+  assert.equal(await h.sleep.maybeCompact({ id: 'session-a' }), null)
+  assert.equal(fs.existsSync(`${logFile}.1`), true, 'the previous generation is kept')
+  assert.ok(fs.statSync(`${logFile}.1`).size > 2048, 'the old file is moved, not copied')
+  const rows = h.sleep.history(10)
+  assert.equal(rows.length, 1, 'the fresh file holds the new row only')
+  assert.equal(rows[0].why, 'below-threshold')
+}
+
+// repeated "nothing to do" rows merge into one line with a count (A-14)
+{
+  const h = harness({ tokens: 1200, settings: { cooldownMs: 60000 }, sleep: { skipMergeMs: 30 } })
+  assert.equal((await h.sleep.maybeCompact({ id: 'session-a' }))?.attempted, true)
+  assert.equal(await h.sleep.maybeCompact({ id: 'session-a' }), null)
+  assert.equal(await h.sleep.maybeCompact({ id: 'session-a' }), null, 'merged, not appended')
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(await h.sleep.maybeCompact({ id: 'session-a' }), null)
+  const skips = h.sleep.history(20).filter(row => row.kind === 'skip' && row.why === 'cooldown')
+  assert.equal(skips.length, 2, 'one row per merge window')
+  assert.equal(skips.at(-1).suppressed, 1, 'the folded-away count rides on the next row')
+}
+
+// a refused replacement reuses the archive instead of duplicating it (A-15)
+{
+  const h = harness({ tokens: 1200, appendThrows: 'once', settings: { mode: 'shelve', keepUnder: 400, triggerTokens: 1000, cooldownMs: 0, minFoldTokens: 100, maxSlices: 1 } })
+  const first = await h.sleep.maybeCompact({ id: 'session-a' })
+  assert.equal(first?.ok, false)
+  assert.equal(h.writes.length, 1, 'the slice is archived once')
+  const statePath = path.join(root, 'index', 'sleep.json')
+  const pending = JSON.parse(fs.readFileSync(statePath, 'utf8')).pending
+  assert.equal(Object.keys(pending).length, 1, 'the archive is recorded before the append')
+  const second = await h.sleep.maybeCompact({ id: 'session-a' })
+  assert.equal(second?.ok, true)
+  assert.equal(h.writes.length, 1, 'the retry does not archive the same span again')
+  assert.equal(h.appended.length, 1, 'the retry only repeats the append')
+  const after = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+  assert.equal(Object.keys(after.pending).length, 0, 'a committed append clears the pending archive')
+  assert.equal(after.shelved.length, 1)
+}
+
+// a chunk that fails mid-way is recorded with its ids and cleaned up (A-15)
+{
+  const h = harness({ tokens: 1200, nodes: 60, nodeChars: 5000, journalThrowsAt: 2, settings: { mode: 'shelve', keepUnder: 400, triggerTokens: 1000, cooldownMs: 0, minFoldTokens: 100, keepRecent: 4, chunkTokens: 10000, maxSlices: 1 } })
+  const result = await h.sleep.maybeCompact({ id: 'session-a' })
+  assert.equal(result?.ok, false)
+  const row = h.sleep.history(20).find(item => item.kind === 'shelve' && item.stage === 'journal')
+  assert.ok(row !== undefined, 'the failed stage is accounted')
+  assert.equal(row.archived.length, 1, 'the ids written before the failure are recorded')
+  assert.deepEqual(row.cleaned, row.archived, 'the half-written part is removed')
+  assert.equal(row.orphaned.length, 0)
+  assert.equal(h.removals.length, 1, 'journal.remove was called')
+  assert.equal(h.sleep.state().pending, 0, 'a failed archive leaves nothing pending')
+}
+
+// repeated refusals quarantine the session; a manual pass clears it (A-15)
+{
+  const h = harness({ tokens: 1200, appendThrows: true, settings: { mode: 'shelve', keepUnder: 400, triggerTokens: 1000, cooldownMs: 0, minFoldTokens: 100, maxSlices: 1 } })
+  for (let attempt = 0; attempt < 5; attempt += 1) await h.sleep.maybeCompact({ id: 'session-a' })
+  assert.equal(h.writes.length, 1, 'the archive is never rewritten while the append is refused')
+  assert.equal(h.sleep.quarantined('session-a'), true, 'five refusals quarantine the session')
+  assert.ok(h.sleep.state().quarantine.includes('session-a'))
+  assert.equal(await h.sleep.maybeCompact({ id: 'session-a' }), null, 'a quarantined session is not retried')
+  assert.ok(h.sleep.history(20).some(row => row.kind === 'skip' && row.why === 'quarantined'))
+  const forced = await h.sleep.maybeCompact({ id: 'session-a', force: true })
+  assert.equal(forced?.ok, false, 'the manual pass retries the append')
+  assert.equal(h.sleep.quarantined('session-a'), false, 'the manual pass cleared the quarantine first')
+}
+
+// tool-call arguments keep 2000 characters and say how much was cut (B-31)
+{
+  const h = harness({ tokens: 700, settings: { mode: 'shelve', keepUnder: 400, triggerTokens: 1000, cooldownMs: 0, minFoldTokens: 100 } })
+  h.events.set(h.nodes[10], {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'tool-call', name: 'ops_bash', id: 'call-long', arguments: 'a'.repeat(5000) }] } },
+  })
+  h.events.set(h.nodes[12], {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'tool-call', name: 'ops_read', id: 'call-short', arguments: 'b'.repeat(100) }] } },
+  })
+  assert.equal((await h.sleep.maybeCompact({ id: 'session-a' }))?.attempted, true)
+  const archived = h.writes.map(item => item.text).join('\n')
+  assert.ok(archived.includes(`${'a'.repeat(2000)}…[截断 3000 字]`), 'the long argument keeps 2000 chars plus a cut marker')
+  assert.ok(archived.includes(`(call ops_read ${'b'.repeat(100)})`), 'a short argument is kept whole')
+  assert.ok(!archived.includes('a'.repeat(2001)), 'the long argument is not kept beyond the budget')
+}
+
+// three triggers on one turn share a single debounced pass (B-32)
+{
+  const h = harness({ tokens: 700, settings: { keepUnder: 400, triggerTokens: 1000, cooldownMs: 0, minFoldTokens: 100 }, sleep: { debounceMs: 40 } })
+  const dispose = h.sleep.attach()
+  h.handlers.get('agent/status')({ agent: { id: 'session-a' }, status: 'running' })
+  h.handlers.get('agent/status')({ agent: { id: 'session-a' }, status: 'idle' })
+  h.handlers.get('session/event')({ id: 'session-a' }, { type: 'turn/end' })
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(h.surfaceCalls.length, 1, 'idle + turn/end fold once, not twice')
+  h.handlers.get('agent/status')({ agent: { id: 'session-a' }, status: 'idle' })
+  dispose()
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(h.surfaceCalls.length, 1, 'dispose clears the queued pass')
+}
+
+// 100k-line log: the tail read stays in the millisecond range (A-14)
+{
+  const h = harness({ settings: { enabled: false } })
+  const at = new Date().toISOString()
+  const rows = []
+  for (let index = 0; index < 100000; index += 1) rows.push({ at, sessionId: 'session-x', kind: 'skip', why: 'span', i: index })
+  fs.mkdirSync(path.dirname(logFile), { recursive: true })
+  fs.writeFileSync(logFile, `${rows.map(row => JSON.stringify(row)).join('\n')}\n`)
+  const time = fn => {
+    const started = process.hrtime.bigint()
+    fn()
+    return Number(process.hrtime.bigint() - started) / 1e6
+  }
+  const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]
+  const state = median([1, 2, 3].map(() => time(() => h.sleep.state())))
+  const tail = median([1, 2, 3].map(() => time(() => h.sleep.history(5))))
+  assert.ok(state < 20, `state() on 100k rows stays under 20 ms (${state.toFixed(2)} ms)`)
+  assert.ok(tail < 5, `history(5) on 100k rows stays under 5 ms (${tail.toFixed(2)} ms)`)
+  assert.equal(h.sleep.history(5).at(-1).i, 99999)
+  assert.equal(h.sleep.state().attempts, 200)
 }
 
 // defaults stay conservative

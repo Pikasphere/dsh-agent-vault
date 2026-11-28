@@ -22,6 +22,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import { isPlainObject, readJson, writeAtomic } from './fs-atomic.js'
+import { withRootLock } from './fs-lock.js'
+import { assertSessionId, expandHome } from './safe-path.js'
+
 /** Default memory ceiling. Long enough for a real handoff, short enough to inherit. */
 export const MEMORY_LIMIT = 4000
 /** One knowledge entry can be much longer; this only stops runaway writes. */
@@ -33,22 +37,6 @@ const ENTRY_ID = /^[a-z0-9][a-z0-9-]{0,79}$/
 
 export function defaultRoot() {
   return path.join(os.homedir(), '.dsh', 'agent-memory')
-}
-
-function readJson(file, fallback) {
-  try {
-    const text = fs.readFileSync(file, 'utf8')
-    return JSON.parse(text)
-  } catch {
-    return fallback
-  }
-}
-
-function writeAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const temp = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(temp, text, 'utf8')
-  fs.renameSync(temp, file)
 }
 
 function latin(text) {
@@ -171,8 +159,8 @@ function score(entry, tokens) {
  * Every mutating method returns the new state the callers render.
  */
 export function createStore(options = {}) {
-  const root = path.resolve(options.rootDir || defaultRoot())
-  const fallbackKnowledge = path.resolve(options.knowledgeDir || path.join(root, 'knowledge'))
+  const root = path.resolve(expandHome(options.rootDir || defaultRoot()))
+  const fallbackKnowledge = path.resolve(expandHome(options.knowledgeDir || path.join(root, 'knowledge')))
   const memoryLimit = clamp(options.memoryLimit, 500, 20000, MEMORY_LIMIT)
   const entryLimit = clamp(options.entryLimit, 2000, 200000, ENTRY_LIMIT)
   const resolveTitle = typeof options.resolveTitle === 'function' ? options.resolveTitle : () => ''
@@ -235,7 +223,7 @@ export function createStore(options = {}) {
   }
 
   function settings() {
-    const raw = readJson(files.settings, {})
+    const raw = readJson(files.settings, {}, { validate: isPlainObject })
     const recallRaw = raw.recall && typeof raw.recall === 'object' ? raw.recall : {}
     const recall = {
       mode: recallRaw.mode === 'lexical' ? 'lexical' : 'hybrid',
@@ -272,11 +260,13 @@ export function createStore(options = {}) {
 
   function resolveKnowledgeRoot() {
     const configured = settings().knowledgeDir.trim()
-    return configured === '' ? fallbackKnowledge : path.resolve(configured)
+    return configured === '' ? fallbackKnowledge : path.resolve(expandHome(configured))
   }
 
   function registry() {
-    const raw = readJson(files.agents, {})
+    const raw = readJson(files.agents, {}, {
+      validate: value => isPlainObject(value) && (value.agents === undefined || Array.isArray(value.agents)),
+    })
     const list = Array.isArray(raw.agents) ? raw.agents : []
     return list.filter(item => item && AGENT_ID.test(String(item.id ?? '')))
   }
@@ -291,8 +281,10 @@ export function createStore(options = {}) {
   // session that has no binding of its own.
 
   function readBindings() {
-    const raw = readJson(files.bindings, {})
-    const sessions = raw && raw.sessions && typeof raw.sessions === 'object' ? raw.sessions : {}
+    const raw = readJson(files.bindings, {}, {
+      validate: value => isPlainObject(value) && (value.sessions === undefined || isPlainObject(value.sessions)),
+    })
+    const sessions = isPlainObject(raw.sessions) ? raw.sessions : {}
     return { version: 1, sessions }
   }
 
@@ -309,14 +301,15 @@ export function createStore(options = {}) {
   }
 
   function setBinding(input = {}) {
-    const sessionId = String(input.sessionId ?? '')
-    if (sessionId === '') throw new MemoryError('bad-session', 'session id required')
-    const next = readBindings()
-    const agentId = String(input.agentId ?? '')
-    if (agentId === '') delete next.sessions[sessionId]
-    else next.sessions[sessionId] = requireAgent(agentId).id
-    saveBindings(next)
-    return { sessionId, agentId: bindingOf(sessionId) }
+    const sessionId = assertSessionId(input.sessionId)
+    return withRootLock(root, () => {
+      const next = readBindings()
+      const agentId = String(input.agentId ?? '')
+      if (agentId === '') delete next.sessions[sessionId]
+      else next.sessions[sessionId] = requireAgent(agentId).id
+      saveBindings(next)
+      return { sessionId, agentId: bindingOf(sessionId) }
+    })
   }
 
   /**
@@ -386,8 +379,12 @@ export function createStore(options = {}) {
       // Not created yet: leave it unmarked so the first real read retries.
       return
     }
-    migrated.add(dir)
+    // A legacy folder is named after a registered agent, so an empty registry
+    // cannot migrate anything yet. Marking it migrated here used to mean the
+    // migration never ran again once the registry was restored.
     const ids = new Set(registry().map(item => item.id))
+    if (ids.size === 0) return
+    migrated.add(dir)
     for (const entry of directoryEntries) {
       if (!entry.isDirectory() || !ids.has(entry.name)) continue
       const from = path.join(dir, entry.name)
@@ -500,79 +497,86 @@ export function createStore(options = {}) {
   }
 
   function createAgent(input = {}) {
-    const name = collapse(input.name) || 'New agent'
-    const list = registry()
-    const base = latin(name) || 'agent'
-    let id = `${base}-${randomId()}`
-    while (list.some(item => item.id === id)) id = `${base}-${randomId()}`
-    const now = soon()
-    const agent = {
-      id,
-      name: name.slice(0, 80),
-      description: collapse(input.description).slice(0, 400),
-      createdAt: now,
-      updatedAt: now,
-      memoryUpdatedAt: '',
-    }
-    list.push(agent)
-    saveRegistry(list)
-    return view(agent)
+    return withRootLock(root, () => {
+      const name = collapse(input.name) || 'New agent'
+      const list = registry()
+      const base = latin(name) || 'agent'
+      let id = `${base}-${randomId()}`
+      while (list.some(item => item.id === id)) id = `${base}-${randomId()}`
+      const now = soon()
+      const agent = {
+        id,
+        name: name.slice(0, 80),
+        description: collapse(input.description).slice(0, 400),
+        createdAt: now,
+        updatedAt: now,
+        memoryUpdatedAt: '',
+      }
+      list.push(agent)
+      saveRegistry(list)
+      return view(agent)
+    })
   }
 
   function updateAgent(input = {}) {
-    const agent = requireAgent(input.id)
-    const list = registry()
-    const at = list.findIndex(item => item.id === agent.id)
-    const now = soon()
-    if (typeof input.name === 'string' && collapse(input.name) !== '') {
-      list[at] = { ...list[at], name: collapse(input.name).slice(0, 80) }
-    }
-    if (typeof input.description === 'string') {
-      list[at] = { ...list[at], description: collapse(input.description).slice(0, 400) }
-    }
-    list[at] = { ...list[at], updatedAt: now }
-    saveRegistry(list)
-    return view(list[at])
+    return withRootLock(root, () => {
+      const agent = requireAgent(input.id)
+      const list = registry()
+      const at = list.findIndex(item => item.id === agent.id)
+      const now = soon()
+      if (typeof input.name === 'string' && collapse(input.name) !== '') {
+        list[at] = { ...list[at], name: collapse(input.name).slice(0, 80) }
+      }
+      if (typeof input.description === 'string') {
+        list[at] = { ...list[at], description: collapse(input.description).slice(0, 400) }
+      }
+      list[at] = { ...list[at], updatedAt: now }
+      saveRegistry(list)
+      return view(list[at])
+    })
   }
 
   function deleteAgent(input = {}) {
-    const agent = requireAgent(input.id)
-    const list = registry().filter(item => item.id !== agent.id)
-    saveRegistry(list)
-    try {
-      fs.rmSync(memoryFile(agent.id), { force: true })
-      fs.rmSync(logFile(agent.id), { force: true })
-    } catch {
-      /* memory already gone */
-    }
-    let removedEntries = 0
-    if (input.deleteKnowledge === true) {
-      for (const entry of entries()) {
-        if (entry.agent !== agent.id) continue
-        try {
-          fs.rmSync(path.join(knowledgeRoot(), `${entry.id}.md`), { force: true })
-          removedEntries += 1
-        } catch {
-          /* already gone */
+    return withRootLock(root, () => {
+      const agent = requireAgent(input.id)
+      const list = registry().filter(item => item.id !== agent.id)
+      saveRegistry(list)
+      try {
+        fs.rmSync(memoryFile(agent.id), { force: true })
+        fs.rmSync(logFile(agent.id), { force: true })
+      } catch {
+        /* memory already gone */
+      }
+      let removedEntries = 0
+      if (input.deleteKnowledge === true) {
+        for (const entry of entries()) {
+          if (entry.agent !== agent.id) continue
+          try {
+            fs.rmSync(path.join(knowledgeRoot(), `${entry.id}.md`), { force: true })
+            removedEntries += 1
+          } catch {
+            /* already gone */
+          }
         }
       }
-    }
-    const current = settings()
-    if (current.activeVault === agent.id) saveSettings({ activeVault: '' })
-    const bindings = readBindings()
-    let unbound = 0
-    for (const sessionId of Object.keys(bindings.sessions)) {
-      if (bindings.sessions[sessionId] !== agent.id) continue
-      delete bindings.sessions[sessionId]
-      unbound += 1
-    }
-    if (unbound > 0) saveBindings(bindings)
-    return { removed: agent.id, knowledgeRemoved: removedEntries, unbound: unbound }
+      const current = settings()
+      if (current.activeVault === agent.id) saveSettings({ activeVault: '' })
+      const bindings = readBindings()
+      let unbound = 0
+      for (const sessionId of Object.keys(bindings.sessions)) {
+        if (bindings.sessions[sessionId] !== agent.id) continue
+        delete bindings.sessions[sessionId]
+        unbound += 1
+      }
+      if (unbound > 0) saveBindings(bindings)
+      return { removed: agent.id, knowledgeRemoved: removedEntries, unbound: unbound }
+    })
   }
 
   function saveSettings(patch = {}) {
-    const current = settings()
-    const next = { ...current }
+    return withRootLock(root, () => {
+      const current = settings()
+      const next = { ...current }
     if (typeof patch.knowledgeDir === 'string') next.knowledgeDir = patch.knowledgeDir.trim()
     if (typeof patch.activeVault === 'string') next.activeVault = patch.activeVault
     if (typeof patch.hideBoundSessions === 'boolean') next.hideBoundSessions = patch.hideBoundSessions
@@ -631,35 +635,38 @@ export function createStore(options = {}) {
     if (next.activeVault !== '' && !registry().some(item => item.id === next.activeVault)) {
       next.activeVault = ''
     }
-    writeAtomic(files.settings, `${JSON.stringify(next, null, 2)}\n`)
-    return next
+      writeAtomic(files.settings, `${JSON.stringify(next, null, 2)}\n`)
+      return next
+    })
   }
 
   function writeMemory(input = {}) {
-    const agent = requireAgent(input.id)
-    const text = String(input.content ?? '').replace(/\r\n/g, '\n').trim()
-    if (text.length > memoryLimit) {
-      throw new MemoryError(
-        'memory-too-long',
-        `memory is ${text.length} characters; the limit is ${memoryLimit}. Compress it, keeping only what the next run must know.`,
-      )
-    }
-    writeAtomic(memoryFile(agent.id), text === '' ? '' : `${text}\n`)
-    const list = registry()
-    const at = list.findIndex(item => item.id === agent.id)
-    const now = soon()
-    list[at] = { ...list[at], memoryUpdatedAt: now, updatedAt: now }
-    saveRegistry(list)
-    const note = collapse(input.note)
-    const sessionId = String(input.sessionId ?? '').trim()
-    const tag = sessionId === '' ? '' : ` [session: ${sessionId}]`
-    const line = `\n## ${now}${note === '' ? '' : ` — ${note}`}${tag}\n\n${text === '' ? '(cleared)' : text}\n`
-    try {
-      fs.appendFileSync(logFile(agent.id), line, 'utf8')
-    } catch {
-      /* audit log is best effort */
-    }
-    return { id: agent.id, chars: text.length, updatedAt: now, limit: memoryLimit }
+    return withRootLock(root, () => {
+      const agent = requireAgent(input.id)
+      const text = String(input.content ?? '').replace(/\r\n/g, '\n').trim()
+      if (text.length > memoryLimit) {
+        throw new MemoryError(
+          'memory-too-long',
+          `memory is ${text.length} characters; the limit is ${memoryLimit}. Compress it, keeping only what the next run must know.`,
+        )
+      }
+      writeAtomic(memoryFile(agent.id), text === '' ? '' : `${text}\n`)
+      const list = registry()
+      const at = list.findIndex(item => item.id === agent.id)
+      const now = soon()
+      list[at] = { ...list[at], memoryUpdatedAt: now, updatedAt: now }
+      saveRegistry(list)
+      const note = collapse(input.note)
+      const sessionId = String(input.sessionId ?? '').trim()
+      const tag = sessionId === '' ? '' : ` [session: ${sessionId}]`
+      const line = `\n## ${now}${note === '' ? '' : ` — ${note}`}${tag}\n\n${text === '' ? '(cleared)' : text}\n`
+      try {
+        fs.appendFileSync(logFile(agent.id), line, 'utf8')
+      } catch {
+        /* audit log is best effort */
+      }
+      return { id: agent.id, chars: text.length, updatedAt: now, limit: memoryLimit }
+    })
   }
 
   function listKnowledge(input = {}) {
@@ -736,53 +743,55 @@ export function createStore(options = {}) {
   }
 
   function saveKnowledge(input = {}) {
-    const contributor = typeof input.id === 'string' && input.id !== '' ? requireAgent(input.id).id : ''
-    const requested = typeof input.entry === 'string' && input.entry !== '' ? String(input.entry) : ''
-    const content = String(input.content ?? '').replace(/\r\n/g, '\n').trim()
-    if (content === '') throw new MemoryError('empty-entry', 'content must not be empty')
-    if (content.length > entryLimit) {
-      throw new MemoryError('entry-too-long', `content is ${content.length} characters; the limit is ${entryLimit}`)
-    }
-    const title = collapse(input.title) || collapse(content.split('\n')[0]).slice(0, 80) || 'Untitled'
-    const tags = Array.isArray(input.tags)
-      ? input.tags.map(item => collapse(item)).filter(Boolean).slice(0, 12)
-      : collapse(input.tags).split(',').map(item => collapse(item)).filter(Boolean).slice(0, 12)
-    const wantedProject = collapse(input.project).slice(0, 40)
-    if (wantedProject !== '' && !PROJECT_ID.test(wantedProject)) {
-      throw new MemoryError('bad-project', `invalid project id: ${wantedProject}`)
-    }
-    const dir = knowledgeRoot()
-    const existingEntries = entries()
-    const existing = requested === '' ? undefined : existingEntries.find(item => item.id === requested)
-    let entryId = requested
-    let created = soon()
-    if (existing) {
-      created = existing.created || created
-    } else if (requested === '') {
-      const base = latin(title) || `note-${randomId()}`
-      entryId = base
-      const taken = new Set(existingEntries.map(item => item.id))
-      let suffix = 2
-      while (taken.has(entryId)) {
-        entryId = `${base}-${suffix}`
-        suffix += 1
+    return withRootLock(root, () => {
+      const contributor = typeof input.id === 'string' && input.id !== '' ? requireAgent(input.id).id : ''
+      const requested = typeof input.entry === 'string' && input.entry !== '' ? String(input.entry) : ''
+      const content = String(input.content ?? '').replace(/\r\n/g, '\n').trim()
+      if (content === '') throw new MemoryError('empty-entry', 'content must not be empty')
+      if (content.length > entryLimit) {
+        throw new MemoryError('entry-too-long', `content is ${content.length} characters; the limit is ${entryLimit}`)
       }
-    }
-    if (!ENTRY_ID.test(entryId)) throw new MemoryError('bad-entry', `invalid entry id: ${entryId}`)
-    const updated = soon()
-    const entry = {
-      id: entryId,
-      title: title.slice(0, 120),
-      tags: tags,
-      agent: contributor !== '' ? contributor : existing?.agent ?? '',
-      project: wantedProject !== '' ? wantedProject : existing?.project ?? '',
-      created: created,
-      updated: updated,
-      source: collapse(input.source).slice(0, 120),
-      body: content,
-    }
-    writeAtomic(path.join(dir, `${entryId}.md`), renderEntry(entry))
-    return { entry: entryId, created: existing === undefined, updated: updated, title: entry.title, agent: entry.agent, project: entry.project }
+      const title = collapse(input.title) || collapse(content.split('\n')[0]).slice(0, 80) || 'Untitled'
+      const tags = Array.isArray(input.tags)
+        ? input.tags.map(item => collapse(item)).filter(Boolean).slice(0, 12)
+        : collapse(input.tags).split(',').map(item => collapse(item)).filter(Boolean).slice(0, 12)
+      const wantedProject = collapse(input.project).slice(0, 40)
+      if (wantedProject !== '' && !PROJECT_ID.test(wantedProject)) {
+        throw new MemoryError('bad-project', `invalid project id: ${wantedProject}`)
+      }
+      const dir = knowledgeRoot()
+      const existingEntries = entries()
+      const existing = requested === '' ? undefined : existingEntries.find(item => item.id === requested)
+      let entryId = requested
+      let created = soon()
+      if (existing) {
+        created = existing.created || created
+      } else if (requested === '') {
+        const base = latin(title) || `note-${randomId()}`
+        entryId = base
+        const taken = new Set(existingEntries.map(item => item.id))
+        let suffix = 2
+        while (taken.has(entryId)) {
+          entryId = `${base}-${suffix}`
+          suffix += 1
+        }
+      }
+      if (!ENTRY_ID.test(entryId)) throw new MemoryError('bad-entry', `invalid entry id: ${entryId}`)
+      const updated = soon()
+      const entry = {
+        id: entryId,
+        title: title.slice(0, 120),
+        tags: tags,
+        agent: contributor !== '' ? contributor : existing?.agent ?? '',
+        project: wantedProject !== '' ? wantedProject : existing?.project ?? '',
+        created: created,
+        updated: updated,
+        source: collapse(input.source).slice(0, 120),
+        body: content,
+      }
+      writeAtomic(path.join(dir, `${entryId}.md`), renderEntry(entry))
+      return { entry: entryId, created: existing === undefined, updated: updated, title: entry.title, agent: entry.agent, project: entry.project }
+    })
   }
 
   function deleteKnowledge(input = {}) {

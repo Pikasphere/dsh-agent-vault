@@ -146,6 +146,7 @@ window.__ModuleLoader__.load({
         journalEmpty: '这个智能体还没有写日志。',
         journalReadOnly: '日志是追加式的，已有条目只读；要补充就新建一条。',
         team: '团队',
+        labelSep: '：',
         teamHint: '项目 = 1 负责人 + N 成员，成员都是已注册智能体。分配后自动唤起成员会话，汇报自动回到负责人。',
         teamNew: '新建项目',
         teamName: '项目名',
@@ -471,6 +472,7 @@ window.__ModuleLoader__.load({
         journalEmpty: 'This agent has not written a journal entry yet.',
         journalReadOnly: 'The journal is append-only, so an existing entry is read-only; add a new one instead.',
         team: 'Teams',
+        labelSep: ': ',
         teamHint: 'A project is one lead and several members, all registered agents. Assigning a task wakes the member, and reports come back to the lead.',
         teamNew: 'New project',
         teamName: 'Project name',
@@ -1126,6 +1128,69 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Backoff for sync failure diagnostics: 5s, doubling to a 5min cap. */
+    function diagDelayMs(failures) {
+      const step = Math.min(Math.max(Number(failures) || 1, 1) - 1, 6)
+      return Math.min(300000, 5000 * 2 ** step)
+    }
+
+    /** Escape a value for HTML text or a double-quoted attribute. */
+    function escape(value) {
+      return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch])
+    }
+
+    /** CSS selector-safe session id: host ids are UUID-shaped, so anything
+        with quotes, brackets or whitespace never reaches style.textContent. */
+    function cssSessionId(value) {
+      return typeof value === 'string' && /^[A-Za-z0-9._:-]+$/.test(value) ? value : ''
+    }
+
+    /** Identify the focused sidebar row across an innerHTML rebuild. The key is
+        a JSON tuple so a session in an agent block and one in a project block
+        do not collide; no selector escaping is needed to compare it. */
+    function focusKeyOf(el) {
+      if (el === null || el === undefined || typeof el.closest !== 'function') return ''
+      const node = el.closest('[data-session],[data-agent],[data-action]')
+      if (node === null) return ''
+      const attr = name => {
+        const value = typeof node.getAttribute === 'function' ? node.getAttribute(name) : null
+        return value ?? ''
+      }
+      const action = attr('data-action')
+      const session = attr('data-session')
+      const agentNode = node.closest('[data-agent]')
+      const projectNode = node.closest('[data-project]')
+      const agent = agentNode === null ? '' : agentNode.getAttribute('data-agent') ?? ''
+      const project = projectNode === null ? '' : projectNode.getAttribute('data-project') ?? ''
+      if (action === '' && session === '' && agent === '' && project === '') return ''
+      return JSON.stringify([action, session, agent, project])
+    }
+
+    /** Restore focus to the row identified by focusKeyOf after a rebuild. */
+    function restoreFocus(root, key) {
+      if (root === null || root === undefined || key === '' || typeof root.querySelectorAll !== 'function') return false
+      let parsed
+      try {
+        parsed = JSON.parse(key)
+      } catch {
+        return false
+      }
+      if (!Array.isArray(parsed) || parsed.length !== 4) return false
+      let nodes
+      try {
+        nodes = root.querySelectorAll('[data-session],[data-agent],[data-action]')
+      } catch {
+        return false
+      }
+      for (const node of nodes) {
+        if (focusKeyOf(node) !== key) continue
+        if (typeof node.focus !== 'function') continue
+        node.focus()
+        return true
+      }
+      return false
+    }
+
     /** First child of a sidebar region that is not one of this plugin's two
         sections. `firstElementChild` returned our own team block after the first
         mount, so every 5s sync "moved" both sections in front of it again; that
@@ -1243,6 +1308,10 @@ window.__ModuleLoader__.load({
       // dialog, and nothing is written until the user confirms the diff.
       const [memberOpen, setMemberOpen] = useState(false)
       const [memberDraft, setMemberDraft] = useState([])
+      // The membership snapshot the draft was built from. Diffing against this
+      // instead of the live room.members means a member who joined elsewhere
+      // while the dialog was open is never treated as a leave on Confirm.
+      const [memberBase, setMemberBase] = useState([])
       const [memberSaving, setMemberSaving] = useState(false)
       const [memberError, setMemberError] = useState('')
       // Scroll state for the room transcript: the ref is the scroll container,
@@ -1330,6 +1399,7 @@ window.__ModuleLoader__.load({
           if (event.key !== 'Escape' || memberSaving) return
           setMemberOpen(false)
           setMemberDraft([])
+          setMemberBase([])
           setMemberError('')
         }
         document.addEventListener('keydown', onKey)
@@ -1349,6 +1419,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         setMemberOpen(false)
         setMemberDraft([])
+        setMemberBase([])
         setMemberError('')
         setMemberSaving(false)
       }, [roomId])
@@ -1771,7 +1842,7 @@ window.__ModuleLoader__.load({
         if (project === null) return ''
         const role = project.lead === id ? t('teamLead') : t('teamMembers')
         const room = teamRooms.find(item => item.id === project.roomId)
-        return `${t('team')}：${project.name} · ${role}${room === undefined ? '' : ` · ${t('teamRoom')}：${room.name}`}`
+        return `${t('team')}${t('labelSep')}${project.name} · ${role}${room === undefined ? '' : ` · ${t('teamRoom')}${t('labelSep')}${room.name}`}`
       }
 
       const openRoom = id => {
@@ -1813,7 +1884,9 @@ window.__ModuleLoader__.load({
 
       const openMemberManager = () => {
         if (!roomData?.room) return
-        setMemberDraft([...(roomData.room.members ?? [])])
+        const members = [...(roomData.room.members ?? [])]
+        setMemberBase(members)
+        setMemberDraft(members)
         setMemberError('')
         setMemberOpen(true)
       }
@@ -1822,6 +1895,7 @@ window.__ModuleLoader__.load({
         if (memberSaving) return
         setMemberOpen(false)
         setMemberDraft([])
+        setMemberBase([])
         setMemberError('')
       }, [memberSaving])
 
@@ -1836,7 +1910,10 @@ window.__ModuleLoader__.load({
       const confirmMemberDraft = async () => {
         if (!roomData?.room || memberSaving) return
         const room = roomData.room
-        const diff = roomMemberDiff(room.members, memberDraft)
+        // Diff against the snapshot taken when the dialog opened: a member who
+        // joined elsewhere during the dialog is absent from both sides, so the
+        // confirm leaves them alone instead of silently removing them.
+        const diff = roomMemberDiff(memberBase, memberDraft)
         if (diff.join.length === 0 && diff.leave.length === 0) {
           closeMemberManager()
           return
@@ -1883,6 +1960,7 @@ window.__ModuleLoader__.load({
         }
         setMemberOpen(false)
         setMemberDraft([])
+        setMemberBase([])
         setNotice(t('noticeSaved'))
       }
 
@@ -2474,7 +2552,7 @@ window.__ModuleLoader__.load({
                     setRoomId(project.roomId)
                   },
                 },
-                `${t('teamRoom')}：${room.name}`,
+                `${t('teamRoom')}${t('labelSep')}${room.name}`,
               ),
           open
             ? members.map(member =>
@@ -3718,7 +3796,7 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'am-row' },
-                  h('span', { className: 'am-label' }, `${t('team')}：${teamOfAgent(vault.id).name}`),
+                  h('span', { className: 'am-label' }, `${t('team')}${t('labelSep')}${teamOfAgent(vault.id).name}`),
                   h('span', { className: 'am-note-dim' }, teamOfAgent(vault.id).lead === vault.id ? t('teamLead') : t('teamMembers')),
                   h('span', { style: { flex: 1 } }),
                   h('button', { className: 'am-btn am-btn-sm am-btn-ghost', onClick: () => setTab('team') }, t('team')),
@@ -3883,7 +3961,7 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'am-room-stat' }, `${roomData.total} ${t('messagesUnit')}`),
                     boundTeam === null
                       ? null
-                      : h('span', { className: 'am-room-stat is-team' }, `${t('roomTeam')}：${boundTeam.name}`),
+                      : h('span', { className: 'am-room-stat is-team' }, `${t('roomTeam')}${t('labelSep')}${boundTeam.name}`),
                   ),
                 ),
                 h(
@@ -4631,8 +4709,6 @@ window.__ModuleLoader__.load({
         } catch {
           /* storage can be unavailable in hardened compositions */
         }
-        const escape = value =>
-          String(value ?? '').replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch])
         const savePrefs = () => {
           try {
             window.localStorage.setItem(prefsKey, JSON.stringify({ sort: sortMode, showArchived, sectionOpen, teamsOpen, compactAll }))
@@ -4807,7 +4883,7 @@ window.__ModuleLoader__.load({
           const results = await Promise.allSettled(ids.map(sessionId => postOp('archive.set', { sessionId, level })))
           const failed = results.find(result => result.status === 'rejected')
           if (failed !== undefined) {
-            showToast(`${t('ctxFailed')}：${String(failed.reason?.message ?? failed.reason ?? '')}`, true)
+            showToast(`${t('ctxFailed')}${t('labelSep')}${String(failed.reason?.message ?? failed.reason ?? '')}`, true)
           } else {
             showToast(level === 'strong' ? t('ctxDoneStrong') : level === 'weak' ? t('ctxDoneArchive') : t('ctxDoneUnarchive'))
           }
@@ -4833,7 +4909,7 @@ window.__ModuleLoader__.load({
             showToast(t('ctxDoneNew'))
             await sync()
           } catch (error) {
-            showToast(`${t('ctxFailed')}：${String(error?.message ?? error)}`, true)
+            showToast(`${t('ctxFailed')}${t('labelSep')}${String(error?.message ?? error)}`, true)
           }
         }
 
@@ -5104,6 +5180,7 @@ window.__ModuleLoader__.load({
             )
           }
           const keepScroll = list.scrollTop
+          const focusKey = focusKeyOf(document.activeElement)
           const agentHtml = visible
             .map(agent => {
               const open = !compactAll && !collapsed.has(agent.agentId)
@@ -5123,10 +5200,12 @@ window.__ModuleLoader__.load({
           if (agentHtml === '') {
             list.innerHTML = `<div class="am-side-empty">${escape(t('sideSearchEmpty'))}</div>`
             list.scrollTop = keepScroll
+            restoreFocus(list, focusKey)
             return
           }
           list.innerHTML = agentHtml
           list.scrollTop = keepScroll
+          restoreFocus(list, focusKey)
         }
 
         /** The team block is its own section in the sidebar, above the agent list. */
@@ -5199,7 +5278,7 @@ window.__ModuleLoader__.load({
               `<span class="am-project-side-title">${escape(project.name)}</span>` +
               `<span class="am-side-agent-count">${[{ id: project.lead }, ...(project.members ?? []).map(id => ({ id }))].reduce((sum, member) => sum + (lastAgents.find(item => item.agentId === member.id)?.sessions.length ?? 0), 0)}</span>` +
               `</button>` +
-              (open ? (room === undefined ? '' : `<div class="am-project-side-room">${escape(t('teamRoom'))}：${escape(room)}</div>`) + memberHtml : '') +
+              (open ? (room === undefined ? '' : `<div class="am-project-side-room">${escape(t('teamRoom'))}${escape(t('labelSep'))}${escape(room)}</div>`) + memberHtml : '') +
               `</div>`
             )
           })
@@ -5214,8 +5293,10 @@ window.__ModuleLoader__.load({
           if (signature === host.dataset.stamp) return
           host.dataset.stamp = signature
           const keepScroll = list.scrollTop
+          const focusKey = focusKeyOf(document.activeElement)
           list.innerHTML = rows.join('')
           list.scrollTop = keepScroll
+          restoreFocus(list, focusKey)
         }
 
         const renderSections = () => {
@@ -5578,7 +5659,15 @@ window.__ModuleLoader__.load({
           }
         }
 
+        let syncing = false
+        let syncFailures = 0
+        let diagLastAt = 0
         const sync = async () => {
+          // A slow backend can exceed the 5s interval. Without this guard two
+          // rounds overlap and whichever finishes last overwrites the newer
+          // lastAgents/lastProjects with an older snapshot.
+          if (syncing) return
+          syncing = true
           try {
             const payload = await request('/state')
             if (stopped) return
@@ -5586,9 +5675,9 @@ window.__ModuleLoader__.load({
             // Only hide conversations we are able to list ourselves: an unmounted
             // section plus this stylesheet would remove them from the UI entirely.
             const mounted = document.getElementById('am-sidebar-agents') !== null
-            const ids = !mounted || state?.hideBoundSessions === false ? [] : (state?.bindings ?? []).map(item => item.sessionId)
+            const ids = !mounted || state?.hideBoundSessions === false ? [] : (state?.bindings ?? []).map(item => cssSessionId(item.sessionId))
             const css = ids
-              .filter(id => typeof id === 'string' && id !== '')
+              .filter(id => id !== '')
               .map(id => `[data-row-key="session:${id}"]{display:none!important}`)
               .join('')
             if (css !== applied) {
@@ -5666,17 +5755,26 @@ window.__ModuleLoader__.load({
             } else if (banner !== null) {
               banner.remove()
             }
+            syncFailures = 0
           } catch (error) {
             /* The API may not be mounted yet — but if it keeps failing, the
-               section never appears and nothing else says why. */
-            reportDiag({
-              stage: 'sync',
-              message: String(error?.message ?? error),
-              regionArea: document.querySelector('[class*="regionArea"]') !== null,
-              aside: document.querySelector('aside') !== null,
-              host: document.getElementById('am-sidebar-agents') !== null,
-              url: location.href.split('?')[0],
-            })
+               section never appears and nothing else says why. Back off so a
+               persistent failure does not write a diag line every 5 seconds. */
+            syncFailures += 1
+            const now = Date.now()
+            if (now - diagLastAt >= diagDelayMs(syncFailures)) {
+              diagLastAt = now
+              reportDiag({
+                stage: 'sync',
+                message: String(error?.message ?? error),
+                regionArea: document.querySelector('[class*="regionArea"]') !== null,
+                aside: document.querySelector('aside') !== null,
+                host: document.getElementById('am-sidebar-agents') !== null,
+                url: location.href.split('?')[0],
+              })
+            }
+          } finally {
+            syncing = false
           }
         }
         void sync()

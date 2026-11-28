@@ -192,5 +192,70 @@ console.log('delete ok')
   fs.rmSync(wide, { recursive: true, force: true })
 }
 
+// A corrupted registry is set aside instead of being silently replaced by the
+// next write, and the store keeps working on an empty registry afterwards.
+{
+  const corruptRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-corrupt-'))
+  fs.writeFileSync(path.join(corruptRoot, 'agents.json'), '{"version":1,"agents":[', 'utf8')
+  const damaged = createStore({ rootDir: corruptRoot, knowledgeDir: path.join(corruptRoot, 'kb') })
+  let noAgent = false
+  try {
+    damaged.resolveVault({})
+  } catch (error) {
+    noAgent = error instanceof MemoryError && error.code === 'no-active-vault'
+  }
+  assert.ok(noAgent)
+  const quarantined = fs.readdirSync(corruptRoot).filter(name => name.startsWith('agents.json.corrupt-'))
+  assert.equal(quarantined.length, 1, 'damaged registry is quarantined, not overwritten')
+  const afterCorrupt = damaged.createAgent({ name: 'After corrupt' })
+  assert.equal(damaged.state().vaults.length, 1)
+  assert.equal(damaged.state().vaults[0].id, afterCorrupt.id)
+  fs.rmSync(corruptRoot, { recursive: true, force: true })
+}
+
+// Array-shaped bindings used to be accepted and then silently dropped: `[]` is
+// an object, so setBinding attached a property that JSON.stringify never wrote.
+{
+  const shapeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shape-'))
+  fs.writeFileSync(path.join(shapeRoot, 'bindings.json'), JSON.stringify({ version: 1, sessions: [] }), 'utf8')
+  const shaped = createStore({ rootDir: shapeRoot, knowledgeDir: path.join(shapeRoot, 'kb') })
+  const made = shaped.createAgent({ name: 'Shape' })
+  const bound = shaped.setBinding({ sessionId: 's-shape-1', agentId: made.id })
+  assert.equal(bound.agentId, made.id, 'setBinding reports the id it actually persisted')
+  const raw = JSON.parse(fs.readFileSync(path.join(shapeRoot, 'bindings.json'), 'utf8'))
+  assert.equal(Array.isArray(raw.sessions), false, 'bindings are stored as an object again')
+  assert.equal(raw.sessions['s-shape-1'], made.id)
+  assert.ok(
+    fs.readdirSync(shapeRoot).some(name => name.startsWith('bindings.json.corrupt-')),
+    'the array-shaped file is quarantined',
+  )
+  fs.rmSync(shapeRoot, { recursive: true, force: true })
+}
+
+// session ids that reach a path join are validated before any file is touched
+{
+  const idRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ids-'))
+  const guarded = createStore({ rootDir: idRoot, knowledgeDir: path.join(idRoot, 'kb') })
+  const owner = guarded.createAgent({ name: 'Owner' })
+  for (const bad of ['../../victim', '..', '.', 'a/b', 'a\\b', 'a\u0000b', 'x'.repeat(129)]) {
+    assert.throws(
+      () => guarded.setBinding({ sessionId: bad, agentId: owner.id }),
+      error => error instanceof MemoryError && error.code === 'bad-session',
+      `rejected session id ${JSON.stringify(bad)}`,
+    )
+  }
+  assert.equal(fs.existsSync(path.join(idRoot, '.agent-vault.lock')), false, 'a rejected id does not take the lock')
+  const good = guarded.setBinding({ sessionId: 'session-ok.1:2_x', agentId: owner.id })
+  assert.equal(good.agentId, owner.id)
+  fs.rmSync(idRoot, { recursive: true, force: true })
+}
+
+// `~` in a configured path means the home directory, not a literal folder
+{
+  const tilde = createStore({ rootDir: '~/dsh-batch1-tilde', knowledgeDir: '~/dsh-batch1-kb' })
+  assert.equal(tilde.root, path.join(os.homedir(), 'dsh-batch1-tilde'))
+  assert.equal(tilde.state().knowledgeDir, path.join(os.homedir(), 'dsh-batch1-kb'))
+}
+
 fs.rmSync(scratch, { recursive: true, force: true })
 console.log('ALL STORE TESTS PASSED')

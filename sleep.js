@@ -66,11 +66,33 @@ export const SLEEP_DEFAULTS = Object.freeze({
  *  request a useful balanced reduction below the implementation's own threshold. */
 export const SLEEP_TRIGGER = 'context-overflow'
 
-export function createSleep({ ctx, store, journals, measureTokens, recordError = () => {} }) {
+export function createSleep({
+  ctx,
+  store,
+  journals,
+  measureTokens,
+  recordError = () => {},
+  // The log is append-only: rotate before it gets large enough to make the
+  // panel's `state()` (which reads its tail every 5 s) expensive.
+  rotateBytes = 5 * 1024 * 1024,
+  // Same (session, reason) skip rows inside this window merge into a count.
+  skipMergeMs = 10 * 60 * 1000,
+  // Three entry points (pre-step, idle, turn/end) schedule the same pass; one
+  // timer per session keeps a burst of them down to a single attempt.
+  debounceMs = 500,
+}) {
   const logFile = path.join(store.root, 'index', 'compaction.jsonl')
   const inFlight = new Set()
   const lastAttempt = new Map()
   const lastProbe = new Map()
+  /** Tail window for `history()`: never parse the whole log to read its end. */
+  const TAIL_BYTES = 256 * 1024
+  /** Merged skip rows, keyed by `${sessionId}\0${why}`. */
+  const skipMemo = new Map()
+  /** One debounced pass per session, shared by all three entry points. */
+  const queued = new Map()
+  /** When each session's last queued pass actually ran (debounce floor). */
+  const lastPassAt = new Map()
 
   function settings() {
     let raw = {}
@@ -108,10 +130,51 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
     }
   }
 
+  /** Keep one previous generation: `compaction.jsonl.1`, then start fresh. */
+  function rotateLog(nextBytes) {
+    if (!Number.isFinite(rotateBytes) || rotateBytes <= 0) return
+    try {
+      // Stat on every row: another process may be appending too, and a cached
+      // size would drift away from the file on disk.
+      const size = fs.statSync(logFile).size
+      if (size === 0 || size + nextBytes <= rotateBytes) return
+      const rotated = `${logFile}.1`
+      try {
+        fs.rmSync(rotated, { force: true })
+      } catch {
+        /* keep going: the append is what matters */
+      }
+      try {
+        fs.renameSync(logFile, rotated)
+      } catch {
+        /* another process may hold it; appending still works */
+      }
+    } catch {
+      /* rotation is best effort and must never break accounting */
+    }
+  }
+
   function record(entry) {
     try {
+      // "Nothing to do" used to be 98.5% of the log: one line per session per
+      // sweep. Count repeats inside the window instead, and let the next real
+      // row carry how many were folded away.
+      if (entry.kind === 'skip' && skipMergeMs > 0) {
+        const key = `${String(entry.sessionId ?? '')}\u0000${String(entry.why ?? '')}`
+        const now = Date.now()
+        const seen = skipMemo.get(key)
+        if (seen !== undefined && now - seen.at < skipMergeMs) {
+          seen.count += 1
+          return false
+        }
+        if (seen !== undefined && seen.count > 0) entry = { ...entry, suppressed: seen.count }
+        skipMemo.set(key, { at: now, count: 0 })
+      }
+      const line = `${JSON.stringify(entry)}\n`
+      const bytes = Buffer.byteLength(line)
       fs.mkdirSync(path.dirname(logFile), { recursive: true })
-      fs.appendFileSync(logFile, `${JSON.stringify(entry)}\n`)
+      rotateLog(bytes)
+      fs.appendFileSync(logFile, line)
       return true
     } catch (error) {
       recordError(store, 'sleep/record', error)
@@ -141,7 +204,9 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
     try {
       const next = { version: 1, ...readState(), ...patch }
       fs.mkdirSync(path.dirname(watermarkFile()), { recursive: true })
-      const tmp = `${watermarkFile()}.tmp`
+      // The pid keeps two host processes from renaming each other's temp file
+      // (store.js/journal.js already do this; sleep was the only omission).
+      const tmp = `${watermarkFile()}.${process.pid}.tmp`
       fs.writeFileSync(tmp, JSON.stringify(next, null, 2))
       fs.renameSync(tmp, watermarkFile())
       return true
@@ -176,6 +241,95 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
   function setFoldStart(sessionId, seq) {
     if (!Number.isFinite(seq)) return
     writeState({ foldStartSeq: { ...watermarks(), [sessionId]: seq } })
+  }
+
+  /**
+   * Archives that were written but whose surface replacement was not yet
+   * committed. A retry must reuse these ids instead of archiving the same span
+   * again: the journal is append-only, so a second pass would leave a duplicate
+   * note for every retry (measured: 3 attempts → 3 identical notes).
+   */
+  function pendingArchives() {
+    const table = readState().pending
+    return table !== null && typeof table === 'object' ? table : {}
+  }
+
+  function pendingOf(stamp) {
+    const entry = pendingArchives()[stamp]
+    if (entry === null || typeof entry !== 'object' || !Array.isArray(entry.ids)) return null
+    return entry
+  }
+
+  function prunePending(table) {
+    const now = Date.now()
+    const entries = Object.entries(table)
+      .filter(([, entry]) => entry !== null && typeof entry === 'object' && Number.isFinite(Date.parse(String(entry.at ?? ''))) && now - Date.parse(entry.at) < 24 * 60 * 60 * 1000)
+      .sort((a, b) => Date.parse(String(a[1].at ?? '')) - Date.parse(String(b[1].at ?? '')))
+    return Object.fromEntries(entries.slice(-200))
+  }
+
+  function setPending(stamp, ids, sessionId) {
+    writeState({ pending: prunePending({ ...pendingArchives(), [stamp]: { ids, sessionId, at: new Date().toISOString() } }) })
+  }
+
+  function clearPending(stamp) {
+    const table = pendingArchives()
+    if (!(stamp in table)) return
+    delete table[stamp]
+    writeState({ pending: table })
+  }
+
+  /**
+   * Consecutive fold failures per session. A host that keeps refusing the
+   * replacement (or a journal that keeps failing) must not be retried forever:
+   * every retry writes another archive. Five in a row quarantine the session
+   * until someone asks for it explicitly.
+   */
+  const QUARANTINE_AFTER = 5
+
+  function failureTable() {
+    const table = readState().failures
+    return table !== null && typeof table === 'object' ? table : {}
+  }
+
+  function quarantineTable() {
+    const table = readState().quarantine
+    return table !== null && typeof table === 'object' ? table : {}
+  }
+
+  function quarantined(sessionId) {
+    return quarantineTable()[sessionId] !== undefined
+  }
+
+  function bumpFailure(sessionId, stage, error) {
+    const table = failureTable()
+    const count = Number(table[sessionId]?.count ?? 0) + 1
+    const detail = {
+      count,
+      at: new Date().toISOString(),
+      stage: String(stage ?? ''),
+      error: String(error?.message ?? error ?? '').slice(0, 200),
+    }
+    const patch = { failures: { ...table, [sessionId]: detail } }
+    if (count >= QUARANTINE_AFTER) {
+      patch.quarantine = { ...quarantineTable(), [sessionId]: detail }
+    }
+    writeState(patch)
+    return count
+  }
+
+  function clearFailures(sessionId) {
+    const table = failureTable()
+    const known = sessionId in table
+    const q = quarantineTable()
+    if (!known && !(sessionId in q)) return
+    if (known) delete table[sessionId]
+    if (sessionId in q) delete q[sessionId]
+    writeState({ failures: table, quarantine: q })
+  }
+
+  function clearQuarantine(sessionId) {
+    clearFailures(sessionId)
   }
 
   /**
@@ -568,6 +722,8 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
     return `${head}${clipped}${tail}`
   }
 
+  /** Archives the folded slice. A chunk that fails mid-way is reported with the
+   *  ids already written, so the caller can record them and clean up. */
   function shelveMessages(session, span, agentId, sessionId, seqs) {
     const parts = []
     for (const seq of seqs) {
@@ -576,24 +732,28 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
       if (text !== '') parts.push(`[#${seq}] ${text}`)
     }
     const body = parts.join(String.fromCharCode(10) + String.fromCharCode(10))
-    if (body === '') return null
+    if (body === '') return { written: [], error: null, body: '' }
     const CHUNK = 15000
     const written = []
     for (let offset = 0; offset < body.length; offset += CHUNK) {
       const slice = body.slice(offset, offset + CHUNK)
       const part = Math.floor(offset / CHUNK) + 1
       const total = Math.ceil(body.length / CHUNK)
-      written.push(
-        journals.write({
-          id: agentId,
-          kind: 'note',
-          title: `${total > 1 ? `归档(${part}/${total}) ` : '归档 '}${sessionId.slice(0, 12)} seq ${span.start}-${span.end}`,
-          text: slice,
-          meta: { sessionId, span: { start: span.start, end: span.end }, part, total, archive: true },
-        }),
-      )
+      try {
+        written.push(
+          journals.write({
+            id: agentId,
+            kind: 'note',
+            title: `${total > 1 ? `归档(${part}/${total}) ` : '归档 '}${sessionId.slice(0, 12)} seq ${span.start}-${span.end}`,
+            text: slice,
+            meta: { sessionId, span: { start: span.start, end: span.end }, part, total, archive: true },
+          }),
+        )
+      } catch (error) {
+        return { written, error, body }
+      }
     }
-    return written
+    return { written, error: null, body }
   }
 
   function nodesBetween(session, start, end) {
@@ -609,13 +769,23 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
     return ''
   }
 
+  /** Clipped tool-call arguments stay usable: commands and file paths used to
+   *  be cut at 400 characters, which hid the actual command far more often. */
+  const TOOL_ARGUMENT_CHARS = 2000
+
   function blocksText(content) {
     if (!Array.isArray(content)) return ''
     const parts = []
     for (const block of content) {
       if (block === null || typeof block !== 'object') continue
       if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
-      else if (block.type === 'tool-call') parts.push(`(call ${block.name ?? ''} ${String(block.arguments ?? '').slice(0, 400)})`)
+      else if (block.type === 'tool-call') {
+        const args = String(block.arguments ?? '')
+        const clipped = args.length > TOOL_ARGUMENT_CHARS
+          ? `${args.slice(0, TOOL_ARGUMENT_CHARS)}…[截断 ${args.length - TOOL_ARGUMENT_CHARS} 字]`
+          : args
+        parts.push(`(call ${block.name ?? ''} ${clipped})`)
+      }
     }
     return parts.join(String.fromCharCode(10)).trim()
   }
@@ -737,29 +907,55 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
     }
     const stamp = spanStamp(sessionId, seqs)
     if (alreadyShelved(session, stamp)) {
+      clearFailures(sessionId)
       record({ at: new Date().toISOString(), kind: 'shelve', ok: true, skipped: 'duplicate', sessionId, stage: 'duplicate', span: { start: span.start, end: span.end, nodes: span.nodes } })
       return { attempted: false, why: 'duplicate' }
     }
-    // Only a hard fold is archived into the journal. A small fold is a cache
-    // move, not a memory: the raw events stay in the session log, which the
-    // session index covers end to end, so writing every slice into the journal
-    // would only pollute it (1,133 such notes by 2026-11-05) and duplicate what
-    // `agent_recall` can already reach.
+    // A 'full' or 'compact' stub quotes the slice and names where it went, so it
+    // can stand alone: for those styles archiving is opt-in (`archive: true`,
+    // used by the deep fold). 'digest' and 'silent' stubs carry no readable copy
+    // — digest keeps a short label plus note ids, silent keeps nothing at all —
+    // so those two always archive; asking them not to would leave a pointer to
+    // nothing.
+    // The raw events also stay in the session log — `surfaceOp replace` rewrites
+    // the projection only — so a journal copy is a convenience, not the only
+    // way back to what was folded.
     const stubStyle = ['full', 'compact', 'digest'].includes(config.stubStyle) ? config.stubStyle : 'silent'
-    // A silent stub carries no readable text, so the slice has to be archived:
-    // the journal/index is then the only way back to what it replaced.
-    // Both 'silent' and 'digest' leave only a pointer behind, so the slice has to
-    // be archived: the journal/index is then the way back to what it replaced.
-    const archive = config.archive !== false || stubStyle === 'silent' || stubStyle === 'digest'
-    let written = null
-    if (archive) {
-      try {
-        written = shelveMessages(session, span, agentId, sessionId, seqs)
-      } catch (error) {
-        record({ at: new Date().toISOString(), kind: 'shelve', ok: false, sessionId, stage: 'journal', error: String(error?.message ?? error).slice(0, 300) })
-        return { attempted: true, ok: false }
+    const archive = config.archive === true || stubStyle === 'silent' || stubStyle === 'digest'
+    // A retry after a refused replacement must reuse the notes already written
+    // for this exact span: the journal is append-only, so archiving again would
+    // leave a duplicate note on every attempt.
+    const pending = pendingOf(stamp)
+    let ids = pending === null ? [] : pending.ids.filter(id => typeof id === 'string' && id !== '')
+    if (pending !== null) probe(sessionId, { seen: 'retry-append', stamp, archived: ids.length })
+    if (pending === null && archive) {
+      const written = shelveMessages(session, span, agentId, sessionId, seqs)
+      if (written.error !== null && written.error !== undefined) {
+        // Record what was already written, then remove those parts so the next
+        // attempt does not archive the same text twice.
+        const cleaned = []
+        if (typeof journals?.remove === 'function') {
+          for (const item of written.written) {
+            try {
+              journals.remove({ id: agentId, entry: item.id })
+              cleaned.push(item.id)
+            } catch {
+              /* leave it behind; the ledger says which ids escaped */
+            }
+          }
+        }
+        const orphaned = written.written.map(item => item.id).filter(id => !cleaned.includes(id))
+        if (orphaned.length > 0) setPending(stamp, orphaned, sessionId)
+        record({
+          at: new Date().toISOString(), kind: 'shelve', ok: false, sessionId, stage: 'journal',
+          archived: written.written.map(item => item.id), cleaned, orphaned,
+          error: String(written.error?.message ?? written.error).slice(0, 400),
+        })
+        bumpFailure(sessionId, 'journal', written.error)
+        return { attempted: true, ok: false, error: written.error }
       }
-      if (written === null || written.length === 0) {
+      ids = written.written.map(item => item.id)
+      if (ids.length === 0) {
         record({
           at: new Date().toISOString(),
           kind: 'skip',
@@ -770,8 +966,10 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
         })
         return { attempted: false, why: 'empty' }
       }
+      // Persist the archive before touching the surface: a crash or a refused
+      // replacement then finds these ids and retries only the append.
+      setPending(stamp, ids, sessionId)
     }
-    const ids = written === null ? [] : written.map(item => item.id)
     // A notice per fold costs a line for every slice the session ever folded
     // (136 of them in one 25k-event conversation) and drags the model's
     // attention to the gap instead of the work. 'silent' keeps the node the
@@ -814,8 +1012,14 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
         archived: ids, span: { start: span.start, end: span.end, nodes: span.nodes },
         error: String(error?.message ?? error).slice(0, 400), durationMs: Date.now() - startedAt,
       })
+      // The archive (and its pending stamp) stays: the retry reuses it and only
+      // repeats the append. Repeated refusals quarantine the session instead of
+      // hammering the journal every cooldown.
+      bumpFailure(sessionId, 'append', error)
       return { attempted: true, ok: false, error }
     }
+    clearPending(stamp)
+    clearFailures(sessionId)
     setFoldStart(sessionId, span.start)
     markShelved(stamp)
     // Two independent numbers on purpose: `shadowedTokenCount` is what the fold
@@ -881,6 +1085,16 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
       return null
     }
     if (config.mode === 'shelve') {
+      // A session whose replacements keep being refused is quarantined instead
+      // of being retried on every trigger. `force` (the manual probe path) is
+      // the way back in.
+      if (quarantined(sessionId)) {
+        if (agent?.force !== true) {
+          record({ at: new Date().toISOString(), kind: 'skip', sessionId, why: 'quarantined', tokens })
+          return null
+        }
+        clearQuarantine(sessionId)
+      }
       inFlight.add(sessionId)
       try {
         let last = null
@@ -920,7 +1134,7 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
                 deep: true,
                 archive: true,
               }
-            : { ...config, maxSlices: 1, archive: false }
+            : { ...config, maxSlices: 1 }
           last = await shelve(sessionId, agent, sliceConfig)
           if (last && last.attempted === true) done = last
           pressure = measureTokens(sessionId)
@@ -945,6 +1159,7 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
         return done ?? last
       } catch (error) {
         record({ at: new Date().toISOString(), kind: 'shelve', ok: false, sessionId, error: String(error?.message ?? error).slice(0, 300) })
+        bumpFailure(sessionId, 'fold', error)
         return { attempted: true, ok: false, error }
       } finally {
         inFlight.delete(sessionId)
@@ -1045,17 +1260,41 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
   /** Turn boundaries only: `compactNow` needs an idle agent, and idle is the one
    *  moment where spending a few seconds on a summary costs the user nothing. */
   function attach() {
-    // Two entry points on purpose. `agent/status` is the precise one (idle is
+    // Three entry points on purpose. `agent/status` is the precise one (idle is
     // when compactNow wants the agent), but it is a scoped event and may not
     // reach a root-level listener on every host build. `session/event` is the
     // post-commit feed and always reaches us, so a committed `turn/end` also
-    // schedules a check just after the turn settles. Both are cheap and
-    // idempotent: inFlight + cooldown absorb the duplicate.
+    // schedules a check just after the turn settles. `agent/pre-step` doubles as
+    // a liveness probe: if neither scoped event arrives, it still tells us the
+    // plugin is receiving anything at all.
+    //
+    // All three can fire for the same settled turn; one debounced pass per
+    // session keeps a burst from folding the same tail several times over.
     const disposers = []
-    // `agent/pre-step` is the hook we know works in this profile (handoff's
-    // archived-session gate runs there), so it doubles as a liveness probe: if
-    // neither scoped event arrives, this one still tells us the plugin is
-    // receiving anything at all.
+    const queuePass = (sessionId, agent, delayMs = 0) => {
+      if (sessionId === '') return
+      const now = Date.now()
+      // Never two passes inside the debounce window: a trigger right after a
+      // pass waits it out instead of folding the fresh stub.
+      const due = Math.max(now + Math.max(0, delayMs), (lastPassAt.get(sessionId) ?? 0) + debounceMs)
+      const previous = queued.get(sessionId)
+      if (previous !== undefined) {
+        // Prefer the rich agent object (it carries the preset scope the host
+        // compaction service is resolved from); a bare { id } is enough.
+        if (agent !== undefined && agent !== null && (previous.agent === undefined || agent?.ctx !== undefined)) previous.agent = agent
+        if (previous.due <= due) return // an earlier pass is already queued
+        clearTimeout(previous.timer)
+      }
+      const entry = previous ?? { agent: undefined }
+      entry.due = due
+      entry.timer = setTimeout(() => {
+        queued.delete(sessionId)
+        lastPassAt.set(sessionId, Date.now())
+        void maybeCompact(entry.agent ?? { id: sessionId })
+      }, Math.max(0, due - now))
+      if (typeof entry.timer.unref === 'function') entry.timer.unref()
+      queued.set(sessionId, entry)
+    }
     disposers.push(
       ctx.effect(
         () =>
@@ -1067,10 +1306,7 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
                 lastProbe.set(sessionId, Date.now())
                 probe(sessionId, { seen: 'pre-step', tokens: measureTokens(sessionId) })
               }
-              const timer = setTimeout(() => {
-                void maybeCompact({ id: sessionId })
-              }, 2000)
-              if (typeof timer.unref === 'function') timer.unref()
+              queuePass(sessionId, payload?.agent, 2000)
             }
             return next()
           }),
@@ -1088,8 +1324,8 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
               else busy.add(which)
             }
             if (status !== 'idle') return
-            probe(String(payload?.agent?.id ?? ''), { seen: 'status-idle' })
-            void maybeCompact(payload?.agent)
+            probe(which, { seen: 'status-idle' })
+            queuePass(which, payload?.agent)
           }),
         'agent-memory: sleep status',
       ),
@@ -1102,10 +1338,7 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
             const sessionId = String(session?.id ?? '')
             if (sessionId === '') return
             probe(sessionId, { seen: 'turn-end' })
-            const timer = setTimeout(() => {
-              void maybeCompact({ id: sessionId })
-            }, 800)
-            if (typeof timer.unref === 'function') timer.unref()
+            queuePass(sessionId, session, 800)
           }),
         'agent-memory: sleep turn-end',
       ),
@@ -1236,6 +1469,14 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
       clearTimeout(selfTest)
       clearTimeout(first)
       clearInterval(timer)
+      for (const entry of queued.values()) {
+        try {
+          clearTimeout(entry.timer)
+        } catch {
+          // best effort
+        }
+      }
+      queued.clear()
       for (const dispose of disposers) {
         try {
           if (typeof dispose === 'function') dispose()
@@ -1246,18 +1487,64 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
     }
   }
 
+  /**
+   * The last `limit` rows, read from the tail of the file.
+   *
+   * This log is append-only and grows by ~6 MB a day, and `state()` reads it on
+   * every panel poll; parsing the whole file twice per poll made the panel slower
+   * the longer the plugin ran (measured: 37 ms for a 200-row read at 17 MB). The
+   * window doubles only when a very long line or a large `limit` needs it.
+   */
+  function tailLines(limit) {
+    const want = Math.max(1, Math.trunc(limit))
+    let size = 0
+    try {
+      size = fs.statSync(logFile).size
+    } catch {
+      return []
+    }
+    if (size === 0) return []
+    let windowBytes = Math.min(TAIL_BYTES, size)
+    for (;;) {
+      const start = Math.max(0, size - windowBytes)
+      const fd = fs.openSync(logFile, 'r')
+      let text = ''
+      try {
+        const buffer = Buffer.alloc(size - start)
+        let filled = 0
+        while (filled < buffer.length) {
+          const read = fs.readSync(fd, buffer, filled, buffer.length - filled, start + filled)
+          if (read <= 0) break
+          filled += read
+        }
+        text = buffer.subarray(0, filled).toString('utf8')
+      } finally {
+        fs.closeSync(fd)
+      }
+      // A window that starts mid-file starts mid-line: drop the torn first line.
+      if (start > 0) {
+        const newline = text.indexOf('\n')
+        text = newline < 0 ? '' : text.slice(newline + 1)
+      }
+      const lines = text.split('\n').filter(Boolean)
+      if (lines.length >= want || start === 0) {
+        const rows = []
+        for (const line of lines.slice(-want)) {
+          try {
+            rows.push(JSON.parse(line))
+          } catch {
+            // a torn tail while another process appends
+          }
+        }
+        return rows
+      }
+      windowBytes *= 2
+    }
+  }
+
   function history(limit = 50) {
     try {
-      const lines = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean)
-      const rows = []
-      for (const line of lines.slice(-Math.max(1, limit))) {
-        try {
-          rows.push(JSON.parse(line))
-        } catch {
-          // a torn tail while another process appends
-        }
-      }
-      return rows
+      return tailLines(limit)
     } catch {
       return []
     }
@@ -1317,10 +1604,11 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
    * Sessions whose last attempts all failed. The host treats a refused
    * compaction as a warning and carries on, so a session can sit over its
    * window with nothing but a warn line in a log nobody reads — this run count
-   * is what the panel turns into a red row.
+   * is what the panel turns into a red row. `preloaded` lets `state()` reuse the
+   * rows it already read instead of reading the file a second time.
    */
-  function failures(window = 200) {
-    const rows = history(window).filter(row => row.ok === true || row.ok === false)
+  function failures(window = 200, preloaded = null) {
+    const rows = (Array.isArray(preloaded) ? preloaded : history(window)).filter(row => row.ok === true || row.ok === false)
     const runs = new Map()
     for (const row of rows) {
       const sessionId = String(row.sessionId ?? '')
@@ -1343,7 +1631,7 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
 
   function state() {
     const rows = history(200)
-    const failing = failures(200)
+    const failing = failures(200, rows)
     return {
       ...settings(),
       logFile,
@@ -1352,9 +1640,22 @@ export function createSleep({ ctx, store, journals, measureTokens, recordError =
       last: rows.length === 0 ? null : rows[rows.length - 1],
       savedTokens: rows.reduce((sum, row) => sum + (Number(row.shadowedTokenCount) || 0), 0),
       failing,
+      quarantine: Object.keys(quarantineTable()),
+      pending: Object.keys(pendingArchives()).length,
       alert: failing.length > 0 && failing[0].count >= 2 ? failing[0] : null,
     }
   }
 
-  return { attach, maybeCompact, settings, state, history, failures, foldSummary, logFile }
+  return {
+    attach,
+    maybeCompact,
+    settings,
+    state,
+    history,
+    failures,
+    foldSummary,
+    logFile,
+    clearQuarantine,
+    quarantined,
+  }
 }

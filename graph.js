@@ -23,6 +23,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { round } from './rank.js'
+import { writeAtomic } from './fs-atomic.js'
 
 export const EDGE = { ref: 0.9, entity: 0.6, session: 0.5 }
 export const MIN_EDGE = 0.35
@@ -235,10 +236,7 @@ export function createAliases(options = {}) {
   /** Create an empty map once, so the file is discoverable and editable. */
   function ensure() {
     if (fs.existsSync(file)) return file
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    const temp = `${file}.${process.pid}.tmp`
-    fs.writeFileSync(temp, '{}\n', 'utf8')
-    fs.renameSync(temp, file)
+    writeAtomic(file, '{}\n')
     return file
   }
 
@@ -266,10 +264,7 @@ export function createAliases(options = {}) {
 
   function save(next) {
     ensure()
-    const temp = `${file}.${process.pid}.tmp`
-    fs.writeFileSync(temp, `${JSON.stringify(next, null, 2)}
-`, 'utf8')
-    fs.renameSync(temp, file)
+    writeAtomic(file, `${JSON.stringify(next, null, 2)}\n`)
     cached = { mtimeMs: -1, items: [] }
     return next
   }

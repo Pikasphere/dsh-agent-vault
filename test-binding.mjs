@@ -41,6 +41,20 @@ assert.equal(store.resolveVault({ sessionId: 's-2' }).id, beta.id)
 assert.throws(() => store.setBinding({ sessionId: 's-3', agentId: 'nope' }), (error) => error instanceof MemoryError && error.code === 'no-vault')
 assert.throws(() => store.setBinding({ sessionId: '', agentId: alpha.id }), (error) => error instanceof MemoryError && error.code === 'bad-session')
 
+// the session id becomes a directory name in the transcript/recall indexes, so
+// anything outside the whitelist is rejected before it can reach a path join
+for (const bad of ['../../victim', '../x', '..', 'a/b', 'a\\b', 'a\u0000b']) {
+  assert.throws(
+    () => store.setBinding({ sessionId: bad, agentId: alpha.id }),
+    (error) => error instanceof MemoryError && error.code === 'bad-session',
+    `rejected ${JSON.stringify(bad)}`,
+  )
+  assert.equal(store.bindingOf(bad), '')
+}
+store.setBinding({ sessionId: 'session-ok.1:2_x', agentId: alpha.id })
+assert.equal(store.bindingOf('session-ok.1:2_x'), alpha.id, 'dots, colons and underscores stay legal')
+store.setBinding({ sessionId: 'session-ok.1:2_x', agentId: '' })
+
 // deleting an agent unbinds its conversations
 store.setBinding({ sessionId: 's-9', agentId: alpha.id })
 assert.equal(store.listBindings().length, 2)

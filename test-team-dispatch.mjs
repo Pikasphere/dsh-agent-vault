@@ -28,8 +28,10 @@ function makeHost(withInbox) {
   const sessions = new Map()
   function agentOf(sessionId) {
     if (!sessions.has(sessionId)) {
+      // The host's agent id is the agent the session is bound to, never the
+      // session id itself — the dispatcher checks that the two agree.
       const agent = {
-        id: sessionId,
+        id: bindings.get(sessionId) ?? sessionId,
         inbox: { nextTurn: [], nextStep: [] },
         deliver(message) {
           delivered.push({ sessionId, id: message.id, text: message.content[0].text })
@@ -180,6 +182,269 @@ await capTeam.reportTask({ project: capProject.id, task: capFirst.id, agent: 'be
 await capDispatch.drain()
 assert.equal(taskDeliveries(), 2, 'the queued task starts when a slot frees')
 assert.equal(capTeam.slots(capProject.id).running, 1)
+
+// ── Batch-2: delivery records, answers, identity, retry limits, drain, stop ──
+
+/** A team store plus a host whose sessions are bound to real agent ids. */
+function scenario(name) {
+  const rootDir = path.join(scratch, name)
+  const bindings = new Map([['sess-alpha', 'alpha'], ['sess-beta', 'beta']])
+  const deliveries = []
+  const sessions = new Map()
+  const behaviour = {}
+  const agentOf = sessionId => {
+    if (!sessions.has(sessionId)) {
+      const agentId = bindings.get(sessionId) ?? sessionId
+      const agent = {
+        id: agentId,
+        inbox: { nextTurn: [], nextStep: [] },
+        followup(message) {
+          if (typeof behaviour.onFollowup === 'function') behaviour.onFollowup(agentId, message)
+          deliveries.push({ agentId, sessionId, id: message.id, text: message.content[0].text })
+          agent.inbox.nextTurn.push(message)
+        },
+      }
+      sessions.set(sessionId, agent)
+    }
+    return sessions.get(sessionId)
+  }
+  const ctx = {
+    get: name => (name === 'sessionController'
+      ? {
+          resolveAgent: async id => ({ agent: agentOf(id) }),
+          create: async () => ({ sessionId: `sess-created-${sessions.size + 1}` }),
+        }
+      : name === 'sessionPersistence' ? { flush: async () => {} } : undefined),
+  }
+  return {
+    team: createTeam({ rootDir, agents: () => agents }),
+    store: {
+      listBindings: () => [...bindings].map(([sessionId, agentId]) => ({ sessionId, agentId })),
+      setBinding: ({ sessionId, agentId }) => bindings.set(sessionId, agentId),
+    },
+    bindings,
+    deliveries,
+    sessions,
+    behaviour,
+    ctx,
+    rootDir,
+  }
+}
+
+/**
+ * Let an autonomous dispatcher reach its terminal state: the queue retries on
+ * its own timer, so a test that only calls `drain()` counts a different number
+ * of passes depending on how long the event loop took.
+ */
+async function settle(dispatch, rounds = 10) {
+  for (let index = 0; index < rounds; index += 1) {
+    await dispatch.drain()
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+}
+
+// A-09: a claim that fails *after* the message went out must not re-send it.
+{
+  const s = scenario('claim-failure')
+  const p = s.team.createProject({ name: '领取竞态', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 'x', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  // A person claims the task in the window between "pending" and "claim".
+  const claim = s.team.claimTask
+  let raced = 0
+  s.team.claimTask = async (...args) => {
+    if (raced === 0) {
+      raced += 1
+      throw Object.assign(new Error('the task moved'), { code: 'bad-state' })
+    }
+    return claim(...args)
+  }
+  await dispatch.drain()
+  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 1, 'the wake still goes out')
+  const attemptRow = s.team.project(p.id).tasks[0].attempts[0]
+  assert.equal(attemptRow.delivery.state, 'sent', 'the delivery is recorded although the claim failed')
+  assert.equal(attemptRow.state, 'queued', 'the attempt stays queued for the next pass')
+  await dispatch.drain()
+  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 1, 'the failed claim did not re-deliver')
+  dispatch.stop()
+}
+
+// A-09: a send that was still `sending` when the process died is not repeated.
+{
+  const s = scenario('sending-restart')
+  const p = s.team.createProject({ name: '未确认', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 's', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const file = path.join(s.rootDir, 'projects', p.id, 'tasks.json')
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+  doc.tasks[0].attempts[0].delivery = { state: 'sending', at: new Date().toISOString() }
+  fs.writeFileSync(file, JSON.stringify(doc, null, 2), 'utf8')
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  await dispatch.drain()
+  assert.equal(s.deliveries.length, 0, 'an unconfirmed send is never repeated')
+  const attemptRow = s.team.project(p.id).tasks[0].attempts[0]
+  assert.equal(attemptRow.delivery.state, 'uncertain', 'it is parked as uncertain for a person to decide')
+  await dispatch.drain()
+  assert.equal(s.deliveries.length, 0, 'uncertain stays parked')
+  assert.equal(attemptRow.state, 'queued')
+}
+
+// A-10: the lead's answer and the original question travel with the wake.
+{
+  const s = scenario('answer')
+  const p = s.team.createProject({ name: '回答', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: '选型', brief: '在 A/B 里选', assignee: 'beta', createdBy: 'alpha' })
+  await s.team.claimTask({ project: p.id, task: task.id, agent: 'beta' })
+  await s.team.reportTask({ project: p.id, task: task.id, agent: 'beta', state: 'waiting', summary: '都能过', question: '优先延迟还是内存' })
+  await s.team.assignTask({ project: p.id, task: task.id, member: 'beta', by: 'alpha', note: '优先延迟' })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  await dispatch.drain()
+  const wake = s.deliveries.find(item => item.agentId === 'beta')
+  assert.ok(wake !== undefined)
+  assert.match(wake.text, /\[Lead answer\] 优先延迟/, 'the answer comes first')
+  assert.match(wake.text, /\[Your earlier question\] 优先延迟还是内存/)
+  assert.match(wake.text, /\[Team task\]/)
+  assert.equal(s.team.project(p.id).tasks[0].status, 'running')
+}
+
+// B-18: the relay never invents a lead conversation.
+{
+  const s = scenario('relay-no-lead')
+  const p = s.team.createProject({ name: '无 lead 会话', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 'r', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  await s.team.claimTask({ project: p.id, task: task.id, agent: 'beta' })
+  await s.team.reportTask({ project: p.id, task: task.id, agent: 'beta', state: 'ready', summary: '好了' })
+  s.bindings.delete('sess-alpha')
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  await dispatch.drain()
+  assert.equal(s.deliveries.filter(item => item.agentId === 'alpha').length, 0, 'the lead is not woken through a made-up session')
+  assert.equal(s.team.pendingRelays().length, 1, 'the report stays queued for the lead')
+  assert.equal([...s.bindings.keys()].some(key => key.startsWith('sess-created')), false, 'no session was created or bound')
+}
+
+// B-18: a binding that resolves to a different agent is not used.
+{
+  const s = scenario('binding-drift')
+  const p = s.team.createProject({ name: '绑定漂移', lead: 'alpha', members: ['beta'], capacity: 2 })
+  await s.team.createTask({ project: p.id, title: 'd', brief: 'beta 的简报', assignee: 'beta', createdBy: 'alpha' })
+  const driftCtx = {
+    get: name => (name === 'sessionController'
+      ? {
+          // The host resolves beta's session to alpha: exactly the drift the
+          // dispatcher has to refuse.
+          resolveAgent: async () => ({ agent: { id: 'alpha', inbox: { nextTurn: [], nextStep: [] }, followup: () => {} } }),
+          create: async () => ({ sessionId: 'sess-should-not-be-created' }),
+        }
+      : undefined),
+  }
+  const dispatch = createTeamDispatch({ ctx: driftCtx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  await dispatch.drain()
+  assert.equal(s.team.pendingDispatches().length, 1, 'the wake stays pending instead of reaching the wrong agent')
+  assert.equal(s.team.project(p.id).tasks[0].status, 'assigned')
+  assert.equal(s.bindings.has('sess-should-not-be-created'), false, 'the existing binding was not overwritten')
+}
+
+// B-15: three consecutive transport failures become a failed attempt.
+{
+  const s = scenario('give-up')
+  s.behaviour.onFollowup = agentId => { if (agentId === 'beta') throw new Error('host is down') }
+  const p = s.team.createProject({ name: '一直失败', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 'f', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  await settle(dispatch)
+  const taskRow = s.team.project(p.id).tasks[0]
+  assert.equal(taskRow.status, 'failed', 'a permanent failure is terminal')
+  assert.equal(taskRow.attempts[0].state, 'failed')
+  assert.equal(taskRow.attempts[0].report.state, 'failed')
+  assert.match(taskRow.attempts[0].report.summary, /host is down/)
+  assert.equal(s.team.pendingDispatches().length, 0, 'a failed attempt is not retried')
+  assert.equal(s.team.pendingRelays().length, 0, 'the failure report was relayed to the lead')
+  assert.ok(s.deliveries.some(item => item.agentId === 'alpha' && /host is down/.test(item.text)))
+  assert.equal(dispatch.pending(), 0, 'nothing is left to retry')
+}
+
+// B-15: a relay that keeps failing is parked as uncertain, not retried forever.
+{
+  const s = scenario('relay-give-up')
+  s.behaviour.onFollowup = agentId => { if (agentId === 'alpha') throw new Error('lead host is down') }
+  const p = s.team.createProject({ name: '转达失败', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 'r', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  await s.team.claimTask({ project: p.id, task: task.id, agent: 'beta' })
+  await s.team.reportTask({ project: p.id, task: task.id, agent: 'beta', state: 'ready', summary: '好了' })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  await settle(dispatch)
+  assert.equal(s.team.pendingRelays().length, 0, 'an undeliverable relay stops being a queue row')
+  assert.equal(s.team.project(p.id).tasks[0].attempts[0].relayDelivery.state, 'uncertain')
+  assert.equal(s.team.project(p.id).tasks[0].attempts[0].relayedAt === undefined, true)
+}
+
+// A-09: a relay that was still `sending` when the process died is parked, not resent.
+{
+  const s = scenario('relay-sending')
+  const p = s.team.createProject({ name: '转达未确认', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 'r', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  await s.team.claimTask({ project: p.id, task: task.id, agent: 'beta' })
+  await s.team.reportTask({ project: p.id, task: task.id, agent: 'beta', state: 'ready', summary: '好了' })
+  const file = path.join(s.rootDir, 'projects', p.id, 'tasks.json')
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+  doc.tasks[0].attempts[0].relayDelivery = { state: 'sending', at: new Date().toISOString() }
+  fs.writeFileSync(file, JSON.stringify(doc, null, 2), 'utf8')
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  await dispatch.drain()
+  assert.equal(s.deliveries.filter(item => item.agentId === 'alpha').length, 0, 'an unconfirmed relay is not repeated')
+  assert.equal(s.team.project(p.id).tasks[0].attempts[0].relayDelivery.state, 'uncertain')
+  assert.equal(s.team.pendingRelays().length, 0, 'it is parked instead of retried forever')
+  dispatch.stop()
+}
+
+// B-21: an unreadable queue is "unknown", never "nothing to do".
+{
+  const brokenTeam = {
+    pendingDispatches() { throw new Error('project.json is unreadable') },
+    pendingRelays() { return [] },
+  }
+  const dispatch = createTeamDispatch({ ctx: { get: () => undefined }, store: fakeStore, team: brokenTeam, log: () => {}, retryMs: 1 })
+  assert.equal(dispatch.pending(), null, 'unknown, not zero')
+  await dispatch.drain()
+  assert.equal(dispatch.pending(), null)
+}
+
+// B-21: one row that throws does not kill the pass for the next row.
+{
+  const s = scenario('bad-row')
+  const p = s.team.createProject({ name: '坏行', lead: 'alpha', members: ['beta'], capacity: 3 })
+  const first = await s.team.createTask({ project: p.id, title: '一', brief: 'b1', assignee: 'beta', createdBy: 'alpha' })
+  await s.team.createTask({ project: p.id, title: '二', brief: 'b2', assignee: 'beta', createdBy: 'alpha' })
+  const slots = s.team.slots
+  let boom = 0
+  s.team.slots = id => {
+    if (boom === 0) {
+      boom += 1
+      throw new Error('slots exploded')
+    }
+    return slots(id)
+  }
+  // A retry inside the same pass would deliver the first row too: keep the
+  // backoff long enough that the measured pass is the only one that runs.
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 500 })
+  await dispatch.drain()
+  assert.equal(boom, 1)
+  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 1, 'the second row was still delivered')
+  assert.equal(s.team.project(p.id).tasks.filter(item => item.status === 'running').length, 1, 'only the healthy row advanced')
+  assert.equal(s.team.project(p.id).tasks.find(item => item.id === first.id).attempts[0].state, 'queued')
+}
+
+// B-06 prep: stop() clears the timer and stops arming new work.
+{
+  const s = scenario('stop')
+  const p = s.team.createProject({ name: '停止', lead: 'alpha', members: ['beta'], capacity: 2 })
+  await s.team.createTask({ project: p.id, title: 'x', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  dispatch.stop()
+  dispatch.kick()
+  await dispatch.drain()
+  assert.equal(s.deliveries.length, 0, 'a stopped dispatcher delivers nothing')
+  assert.equal(s.team.pendingDispatches().length, 1)
+}
 
 fs.rmSync(scratch, { recursive: true, force: true })
 console.log('ALL TEAM DISPATCH TESTS PASSED')

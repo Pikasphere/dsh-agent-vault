@@ -91,5 +91,35 @@ assert.ok(!fs.readFileSync(path.join(scratch, 'mem', 'journal', 'alpha.jsonl'), 
 journals.remove({ id: 'alpha', entry: notesOnly.entries[0].id })
 assert.equal(journals.list({ id: 'alpha', includeCheckpoints: true }).entries.some(entry => entry.id === cp.id), true)
 
+// A torn tail (crash between two appends) must not swallow the next record,
+// and remove() must not silently delete lines it cannot parse.
+{
+  const tornRoot = path.join(scratch, 'torn')
+  const torn = createJournals({ rootDir: tornRoot })
+  const notesFile = torn.fileOf('alpha')
+  fs.mkdirSync(path.dirname(notesFile), { recursive: true })
+  fs.writeFileSync(notesFile, '{"id":"j-torn0001","at":"2026-01-01T00:00:00.000Z","text":"half', 'utf8')
+  torn.write({ id: 'alpha', title: 'after the tear', text: 'the next record must stay readable' })
+  const listed = torn.list({ id: 'alpha' })
+  assert.equal(listed.total, 1, 'the new record parses even though the tail was torn')
+  assert.equal(listed.entries[0].title, 'after the tear')
+  const raw = fs.readFileSync(notesFile, 'utf8')
+  assert.ok(raw.includes('"j-torn0001"'), 'the torn fragment is kept, not deleted')
+  torn.remove({ id: 'alpha', entry: listed.entries[0].id })
+  const afterRemove = fs.readFileSync(notesFile, 'utf8')
+  assert.ok(afterRemove.includes('"j-torn0001"'), 'remove() keeps the unparseable line')
+  assert.ok(!afterRemove.includes('the next record'), 'remove() deletes only the requested entry')
+}
+
+// free-form meta is bounded: a 10 MB blob must not bypass the text quota
+assert.throws(
+  () => journals.write({ id: 'alpha', text: 'ok', meta: { blob: 'x'.repeat(5000) } }),
+  error => error instanceof MemoryError && error.code === 'meta-too-large',
+)
+assert.throws(
+  () => journals.write({ id: 'alpha', text: 'ok', meta: { a: { b: { c: { d: { e: { f: { g: { h: { i: 1 } } } } } } } } } }),
+  error => error instanceof MemoryError && error.code === 'meta-too-large',
+)
+
 fs.rmSync(scratch, { recursive: true, force: true })
 console.log('ALL JOURNAL TESTS PASSED')

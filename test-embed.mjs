@@ -95,6 +95,35 @@ assert.equal(archiveRow.chunk, 0, 'a short note is a single chunk')
 
 built = await vectors.sync(entries())
 assert.equal(built.embedded, 0, 'unchanged text is not re-embedded')
+// V4-B3: an empty list is not "the corpus is empty" — it must not wipe the index.
+{
+  const before = vectors.status()
+  const skipped = await vectors.sync([])
+  assert.equal(skipped.skipped, 'empty-list')
+  assert.equal(vectors.status().present, true, 'sync([]) leaves the store alone')
+  assert.equal(vectors.status().count, before.count)
+  const cleared = await vectors.rebuild([])
+  assert.equal(cleared.count, 0, 'rebuild([]) is the explicit clear')
+  await vectors.sync(entries())
+}
+// V4-B3: an unchanged corpus is not re-synced on every search. Injecting the
+// vector store lets the test count syncs instead of timing 28 MB of hashing.
+{
+  let syncCalls = 0
+  const fakeVectors = {
+    status: () => ({ present: true, model: 'fake', dim: 2, count: 1, chunks: 1, titles: 0 }),
+    sync: async () => { syncCalls += 1; return { count: 1 } },
+    score: async () => new Map(),
+    setTitleWeight: () => {},
+    setSources: () => {},
+  }
+  const fast = createRecall({ rootDir: store.root, store, journals, vectors: fakeVectors, embedder: null })
+  await fast.search({ id: agent.id, query: '归档', mode: 'hybrid' })
+  const afterFirst = syncCalls
+  await fast.search({ id: agent.id, query: '归档', mode: 'hybrid' })
+  assert.equal(afterFirst, 1, 'the first search syncs')
+  assert.equal(syncCalls, 1, 'an unchanged corpus is not synced again')
+}
 
 journals.write({ id: agent.id, title: '桌宠声音', text: '小鲸鱼的泡泡在动，还加了声音' })
 built = await vectors.sync(entries())
@@ -230,6 +259,11 @@ function hasOnnxRuntime() {
 if (fs.existsSync(path.join(realDir, 'onnx', 'model_quantized.onnx')) && hasOnnxRuntime()) {
   const real = createEmbedder({ modelDir: realDir })
   await real.load()
+  // V4-B2: concurrent first calls share one InferenceSession instead of each
+  // building one (the second copy used to leak until GC).
+  const concurrent = createEmbedder({ modelDir: realDir })
+  const [sessionA, sessionB] = await Promise.all([concurrent.load(), concurrent.load()])
+  assert.equal(sessionA, sessionB, 'concurrent load shares one session')
   const [a, b, c] = await real.embed(['右键把会话归档', '可以从右键菜单归档会话', '小鲸鱼的泡泡'])
   assert.equal(real.dim, 512)
   assert.ok(cosine(a, b) > cosine(a, c) + 0.05, `same topic embeds closer (${cosine(a, b).toFixed(3)} vs ${cosine(a, c).toFixed(3)})`)
@@ -323,6 +357,47 @@ fs.rmSync(cutScratch, { recursive: true, force: true })
   const recovered = await store.sync(notes)
   assert.ok(recovered.count === 1, 'the queue recovers once the disk works again')
   fs.rmSync(flaky, { recursive: true, force: true })
+}
+
+// ── V4-B1: the model file itself is part of the index identity ─────────────
+{
+  const swap = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vectors-model-'))
+  const modelDir = path.join(swap, 'bge-small-zh-v1.5', 'onnx')
+  const modelFile = path.join(modelDir, 'model_quantized.onnx')
+  fs.mkdirSync(modelDir, { recursive: true })
+  fs.writeFileSync(modelFile, 'model-a')
+  const mkEmbedder = dim => ({
+    modelPath: modelFile,
+    dim,
+    embed: async texts => texts.map((_, index) => Float32Array.from({ length: dim }, (_, axis) => (axis === index % dim ? 1 : 0))),
+    embedOne: async () => Float32Array.from({ length: dim }, (_, axis) => (axis === 0 ? 1 : 0)),
+  })
+  const entries = [{ id: 'j-swap', src: 'journal', at: '2026-11-20T00:00:00.000Z', title: 'swap', text: 'model identity' }]
+  const first = createVectors({ rootDir: path.join(swap, 'mem'), embedder: mkEmbedder(2), model: '' })
+  await first.sync(entries)
+  assert.equal(first.status().present, true, 'the first build is readable')
+  // Same directory name, different bytes: the directory name alone would reuse
+  // the old rows silently.
+  fs.writeFileSync(modelFile, 'model-b')
+  fs.utimesSync(modelFile, new Date(), new Date(Date.now() + 2000))
+  const swapped = createVectors({ rootDir: path.join(swap, 'mem'), embedder: mkEmbedder(2), model: '' })
+  assert.equal(swapped.status().present, false, 'a swapped onnx invalidates the rows')
+  // Same file, different dimension: a shorter/longer query vector would score a
+  // partial dot product as if it meant something.
+  const dimDir = path.join(swap, 'dim')
+  fs.mkdirSync(dimDir, { recursive: true })
+  fs.writeFileSync(path.join(dimDir, 'model.onnx'), 'model-c')
+  const dimPath = path.join(dimDir, 'model.onnx')
+  const dimEmb = mkEmbedder(2)
+  dimEmb.modelPath = dimPath
+  const dimStore = createVectors({ rootDir: path.join(swap, 'dim-mem'), embedder: { ...dimEmb }, model: 'dim' })
+  await dimStore.sync(entries)
+  const four = { ...mkEmbedder(4), modelPath: dimPath }
+  const mismatch = createVectors({ rootDir: path.join(swap, 'dim-mem'), embedder: four, model: 'dim' })
+  assert.equal(mismatch.status().present, false, 'a dimension mismatch invalidates the rows')
+  const empty = await mismatch.score(entries, 'identity')
+  assert.equal(empty.size, 0, 'a mismatched query never returns a plausible score')
+  fs.rmSync(swap, { recursive: true, force: true })
 }
 
 fs.rmSync(scratch, { recursive: true, force: true })

@@ -9,16 +9,31 @@
  *   Task:    open → assigned → running → (waiting | review | blocked) → done | failed | cancelled
  *   Attempt: queued → running → (running | waiting | ready | blocked | failed | dropped | cancelled)
  *
+ * Invariants the state machine enforces here (each one used to be a comment):
+ *
+ * - only a `running` attempt may report, so a report cannot skip the claim and a
+ *   late report from a superseded attempt cannot land on the new one;
+ * - `claimTask` honours the project capacity, except when the dispatcher (which
+ *   already gated on `slots`) passes `fromDispatch: true`;
+ * - queued work never leaves an archived project: pending queues and stale
+ *   recovery skip it, and archiving cancels the attempts that were open;
+ * - a report is relayed only while its task is still live and its attempt was not
+ *   cancelled; cancelling records `relaySkipped`, the reason it will never go out;
+ * - delivery is recorded on the attempt (`delivery` / `relayDelivery`) before the
+ *   send, so a restart can tell "never sent" from "sent but unconfirmed".
+ *
  * Plain Node file storage, no Cordis dependency, so the model tools, the panel
  * and the tests all use the same functions.
  *
  * Layout:
  *   <root>/team/projects/<projectId>/project.json   members, lead, capacity
- *   <root>/team/projects/<projectId>/tasks.json     materialized tasks + attempts
- *   <root>/team/projects/<projectId>/events.jsonl   append-only audit / recovery source
+ *   <root>/team/projects/<projectId>/tasks.json     materialized tasks + attempts (source of truth)
+ *   <root>/team/projects/<projectId>/events.jsonl   append-only audit log
  *
- * `tasks.json` is derived state that can be rebuilt from `events.jsonl`; the
- * event stream is the source of truth.
+ * `events.jsonl` is an audit log, not a recovery source: it never carried the
+ * task text (`task.created` has no title/brief), the report bodies or the attempt
+ * cancellations, so `tasks.json` cannot be rebuilt from it. Recovery reads
+ * `tasks.json`; the event stream is for people reading history.
  *
  * @module team/store
  */
@@ -55,6 +70,7 @@ const LIMITS = {
   acceptance: 1000,
   summary: 600,
   question: 500,
+  answer: 500,
   note: 1000,
   files: 20,
   filePath: 300,
@@ -202,14 +218,20 @@ export function createTeam(options = {}) {
     return undefined
   }
 
+  /**
+   * Cancel an open attempt. A report it already wrote is deliberately *not*
+   * deleted (it is the record of what the member said) but it must never be
+   * relayed: `relaySkipped` is the durable reason, checked by `pendingRelays`.
+   */
   function cancelActiveAttempt(attempt, reason) {
     if (!ACTIVE_ATTEMPT.has(attempt.state)) return
     attempt.state = 'cancelled'
     attempt.endedAt = soon()
     attempt.cancelledReason = reason
+    attempt.relaySkipped = reason
   }
 
-  function newAttempt(task, assignee) {
+  function newAttempt(task, assignee, extra = {}) {
     return {
       id: newId('a'),
       task: task.id,
@@ -219,7 +241,25 @@ export function createTeam(options = {}) {
       createdAt: soon(),
       startedAt: '',
       endedAt: '',
+      ...extra,
     }
+  }
+
+  /** Running attempts in one project (the dispatcher's concurrency unit). */
+  function runningAttempts(doc) {
+    let running = 0
+    for (const task of doc.tasks) {
+      for (const attempt of task.attempts) {
+        if (attempt.state === 'running') running += 1
+      }
+    }
+    return running
+  }
+
+  function attemptOf(task, attemptId) {
+    const attempt = task.attempts.find(item => item.id === attemptId)
+    if (attempt === undefined) throw new MemoryError('no-attempt', `unknown attempt: ${attemptId}`)
+    return attempt
   }
 
   function requireEditor(project, editor) {
@@ -311,7 +351,7 @@ export function createTeam(options = {}) {
         const doc = readTasks(id)
         const total = doc.tasks.length
         const active = doc.tasks.filter(task => ACTIVE_TASK.has(task.status)).length
-        const running = doc.tasks.filter(task => task.attempts.some(attempt => attempt.state === 'running')).length
+        const running = runningAttempts(doc)
         rows.push({
           id: project.id,
           name: project.name,
@@ -336,7 +376,7 @@ export function createTeam(options = {}) {
   function project(id) {
     const project = readProject(projectIdOf(id))
     const tasks = readTasks(project.id).tasks
-    const running = tasks.filter(task => task.attempts.some(attempt => attempt.state === 'running')).length
+    const running = runningAttempts({ tasks })
     return { ...project, tasks, running }
   }
 
@@ -345,8 +385,7 @@ export function createTeam(options = {}) {
     const id = projectIdOf(projectId)
     const project = readProject(id)
     const doc = readTasks(id)
-    const running = doc.tasks.filter(task => task.attempts.some(attempt => attempt.state === 'running')).length
-    return { project: id, running, capacity: project.capacity }
+    return { project: id, running: runningAttempts(doc), capacity: project.capacity }
   }
 
   function addMember(input = {}) {
@@ -415,7 +454,29 @@ export function createTeam(options = {}) {
       if (project.status === 'archived') return project
       project.status = 'archived'
       saveProject(project)
-      event(id, 'project.archived', { by: input.by })
+      // A frozen project must not leave work that can still be woken or
+      // recovered. Cancel the open attempts here, in the same lock and before
+      // anything can read the new status, and let the task follow them into a
+      // terminal state: "assigned with no open attempt" is not a state the
+      // dispatcher or the panel can act on.
+      const doc = readTasks(id)
+      let cancelled = 0
+      for (const task of doc.tasks) {
+        if (TERMINAL_TASK.has(task.status)) continue
+        const active = activeAttemptOf(task)
+        if (active === undefined) continue
+        cancelActiveAttempt(active, 'project-archived')
+        if (task.status === 'assigned' || task.status === 'running' || task.status === 'waiting') {
+          task.status = 'cancelled'
+          task.closedAt = soon()
+          task.closedBy = input.by
+          task.closeNote = 'project archived'
+          task.updatedAt = task.closedAt
+        }
+        cancelled += 1
+      }
+      if (cancelled > 0) saveTasks(id, doc)
+      event(id, 'project.archived', { by: input.by, cancelled })
       return project
     })
   }
@@ -423,39 +484,44 @@ export function createTeam(options = {}) {
   // ── tasks ──────────────────────────────────────────────────────────────────
 
   function createTask(input = {}) {
-    const project = readProject(projectIdOf(input.project))
-    requireActive(project)
+    // Read once outside the lock so a bad project id / an archived project is a
+    // synchronous error for callers (the tools and the panel rely on that), then
+    // read again inside the lock: the project may be archived between the two.
+    const initial = readProject(projectIdOf(input.project))
+    requireActive(initial)
     const title = textOf(input.title, LIMITS.title, 'bad-task')
     const brief = textOf(input.brief, LIMITS.brief, 'bad-task')
     const acceptance = collapse(input.acceptance).slice(0, LIMITS.acceptance)
     const createdBy = String(input.createdBy ?? 'user')
     if (createdBy !== 'user') requireKnownAgent(createdBy, 'no-agent')
-    const assignee = input.assignee === undefined || input.assignee === null || input.assignee === ''
-      ? ''
-      : requireMember(project, requireKnownAgent(input.assignee, 'no-member'))
-    const now = soon()
-    const task = {
-      id: newId('t'),
-      project: project.id,
-      title,
-      brief,
-      acceptance,
-      assignee,
-      status: 'open',
-      createdBy,
-      attempts: [],
-      knowledge: [],
-      createdAt: now,
-      updatedAt: now,
-      closedAt: '',
-      closedBy: '',
-      closeNote: '',
-    }
-    if (assignee !== '') {
-      task.status = 'assigned'
-      task.attempts.push(newAttempt(task, assignee))
-    }
-    return withLock(project.id, () => {
+    return withLock(initial.id, () => {
+      const project = requireActive(readProject(initial.id))
+      requireEditor(project, createdBy)
+      const assignee = input.assignee === undefined || input.assignee === null || input.assignee === ''
+        ? ''
+        : requireMember(project, requireKnownAgent(input.assignee, 'no-member'))
+      const now = soon()
+      const task = {
+        id: newId('t'),
+        project: project.id,
+        title,
+        brief,
+        acceptance,
+        assignee,
+        status: 'open',
+        createdBy,
+        attempts: [],
+        knowledge: [],
+        createdAt: now,
+        updatedAt: now,
+        closedAt: '',
+        closedBy: '',
+        closeNote: '',
+      }
+      if (assignee !== '') {
+        task.status = 'assigned'
+        task.attempts.push(newAttempt(task, assignee))
+      }
       const doc = readTasks(project.id)
       doc.tasks.push(task)
       saveTasks(project.id, doc)
@@ -475,14 +541,23 @@ export function createTeam(options = {}) {
       const task = findTask(doc, taskIdOf(input.task))
       if (TERMINAL_TASK.has(task.status)) throw new MemoryError('task-closed', `task ${task.id} is ${task.status}`)
       const previous = activeAttemptOf(task)
+      // A waiting member resumes through a fresh attempt: the deterministic
+      // delivery id is bound to an attempt, so "wake the same attempt again"
+      // would be swallowed by the dispatcher's own dedupe. The lead's answer
+      // and the question it answers travel on the new attempt instead.
+      const note = collapse(input.note).slice(0, LIMITS.answer)
+      const question = typeof previous?.report?.question === 'string' ? previous.report.question : ''
       if (previous) cancelActiveAttempt(previous, 'reassigned')
-      const attempt = newAttempt(task, member)
+      const attempt = newAttempt(task, member, {
+        ...(note === '' ? {} : { note }),
+        ...(question === '' ? {} : { previousQuestion: question }),
+      })
       task.attempts.push(attempt)
       task.assignee = member
       task.status = 'assigned'
       task.updatedAt = soon()
       saveTasks(id, doc)
-      event(id, 'task.assigned', { task: task.id, member, attempt: attempt.id })
+      event(id, 'task.assigned', { task: task.id, member, attempt: attempt.id, ...(note === '' ? {} : { note }) })
       return { task, attempt }
     })
   }
@@ -499,6 +574,20 @@ export function createTeam(options = {}) {
       if (task.status !== 'assigned') throw new MemoryError('bad-state', `task ${task.id} is ${task.status}, not assigned`)
       const attempt = activeAttemptOf(task)
       if (!attempt || attempt.state !== 'queued') throw new MemoryError('bad-state', `task ${task.id} has no queued attempt`)
+      // A-07: the capacity is a concurrency limit, not a suggestion. The
+      // dispatcher already skipped rows over the limit before it woke anybody,
+      // so it passes `fromDispatch` to avoid failing *after* the message went
+      // out (which would look like an undelivered attempt and be retried).
+      if (input.fromDispatch !== true) {
+        const running = runningAttempts(doc)
+        if (running >= project.capacity) {
+          throw new MemoryError(
+            'capacity',
+            `project ${project.id} already runs ${running} attempt(s) at capacity ${project.capacity}; ` +
+            'wait for a slot or ask the lead to reassign',
+          )
+        }
+      }
       attempt.state = 'running'
       attempt.startedAt = soon()
       attempt.sessionId = typeof input.sessionId === 'string' ? input.sessionId.slice(0, 120) : ''
@@ -530,6 +619,17 @@ export function createTeam(options = {}) {
         : []
       const attempt = activeAttemptOf(task)
       if (!attempt) throw new MemoryError('no-attempt', `task ${task.id} has no active attempt`)
+      // A-08: a report belongs to the attempt that is actually running. Without
+      // this, a report could skip the claim (task → review with nobody working)
+      // and a late report from a superseded attempt could land on the fresh
+      // queued attempt created by a reassignment.
+      if (attempt.state !== 'running') {
+        throw new MemoryError(
+          'not-running',
+          `task ${task.id} attempt ${attempt.id} is ${attempt.state}; claim the task (team_task_claim) ` +
+          'so the report belongs to a running attempt',
+        )
+      }
       const at = soon()
       attempt.report = {
         state,
@@ -646,6 +746,9 @@ export function createTeam(options = {}) {
   function pendingDispatches() {
     const rows = []
     for (const summary of listProjects()) {
+      // A-11: an archived project is frozen — it must not wake anybody, even
+      // though its members may already have joined a different active team.
+      if (summary.status !== 'active') continue
       const project = readProject(summary.id)
       const doc = readTasks(summary.id)
       for (const task of doc.tasks) {
@@ -661,6 +764,11 @@ export function createTeam(options = {}) {
           member: task.assignee,
           lead: project.lead,
           recovered: attempt.recovered === true,
+          // A-10: the lead's answer and the question it answers ride along.
+          note: typeof attempt.note === 'string' ? attempt.note : '',
+          question: typeof attempt.previousQuestion === 'string' ? attempt.previousQuestion : '',
+          // A-09: what an earlier run recorded about this delivery, if anything.
+          delivery: attempt.delivery ?? null,
         })
       }
     }
@@ -675,20 +783,34 @@ export function createTeam(options = {}) {
     const relayStates = new Set(['waiting', 'ready', 'blocked', 'failed', 'dropped'])
     const rows = []
     for (const summary of listProjects()) {
+      // A-11: frozen projects do not report to anybody.
+      if (summary.status !== 'active') continue
       const project = readProject(summary.id)
       const doc = readTasks(summary.id)
       for (const task of doc.tasks) {
+        // A-12: a closed task has nothing left to accept, and its report would
+        // reach the lead *after* the lead decided; it is history, not a queue row.
+        // `failed`/`blocked` tasks still relay — that is how the lead learns.
+        if (TERMINAL_TASK.has(task.status)) continue
         for (const attempt of task.attempts) {
           if (!attempt.report || !relayStates.has(attempt.report.state)) continue
           if (typeof attempt.relayedAt === 'string' && attempt.relayedAt !== '') continue
+          // A-12: an attempt cancelled by close/reassign keeps its report as a
+          // record, but its report was superseded — never relay it.
+          if (attempt.state === 'cancelled') continue
+          if (typeof attempt.relaySkipped === 'string' && attempt.relaySkipped !== '') continue
+          // A relay that exhausted its retries is parked, not retried forever.
+          if (attempt.relayDelivery?.state === 'uncertain') continue
           rows.push({
             project: project.id,
             task: task.id,
             title: task.title,
+            status: task.status,
             attempt: attempt.id,
             member: attempt.assignee,
             lead: project.lead,
             report: attempt.report,
+            relayDelivery: attempt.relayDelivery ?? null,
           })
         }
       }
@@ -702,12 +824,80 @@ export function createTeam(options = {}) {
     return withLock(id, () => {
       const doc = readTasks(id)
       const task = findTask(doc, taskIdOf(input.task))
-      const attempt = task.attempts.find(item => item.id === input.attempt)
-      if (!attempt) throw new MemoryError('no-attempt', `unknown attempt: ${input.attempt}`)
+      const attempt = attemptOf(task, input.attempt)
       attempt.relayedAt = soon()
       saveTasks(id, doc)
       event(id, 'report.relayed', { task: task.id, attempt: attempt.id, target: String(input.target ?? '') })
       return { task: task.id, attempt: attempt.id, relayedAt: attempt.relayedAt }
+    })
+  }
+
+  const DELIVERY_FIELD = { dispatch: 'delivery', relay: 'relayDelivery' }
+  const DELIVERY_STATES = new Set(['sending', 'sent', 'uncertain'])
+
+  /**
+   * A-09: persist what we know about one outgoing message *before* sending it.
+   *
+   * `sending` is written first, `sent` after the host accepted the message, and
+   * `uncertain` when the two cannot be told apart (the process died in between,
+   * or the channel threw after the send). `none` clears the marker again so a
+   * transport error that certainly did not deliver can be retried.
+   *
+   * The record is the only durable evidence: the host's inbox dedupes pending
+   * message ids, not consumed ones, and its history cannot distinguish "not
+   * sent" from "unreadable".
+   */
+  function recordDelivery(input = {}) {
+    const id = projectIdOf(input.project)
+    return withLock(id, () => {
+      const doc = readTasks(id)
+      const task = findTask(doc, taskIdOf(input.task))
+      const attempt = attemptOf(task, input.attempt)
+      const field = DELIVERY_FIELD[String(input.kind ?? 'dispatch')]
+      if (field === undefined) throw new MemoryError('bad-delivery', 'kind must be dispatch or relay')
+      const state = String(input.state ?? '')
+      if (state === 'none') {
+        delete attempt[field]
+        saveTasks(id, doc)
+        return { task: task.id, attempt: attempt.id, delivery: null }
+      }
+      if (!DELIVERY_STATES.has(state)) throw new MemoryError('bad-delivery', `unknown delivery state: ${state}`)
+      attempt[field] = {
+        state,
+        at: soon(),
+        ...(typeof input.key === 'string' && input.key !== '' ? { key: input.key.slice(0, 160) } : {}),
+        ...(typeof input.reason === 'string' && input.reason !== '' ? { reason: collapse(input.reason).slice(0, 200) } : {}),
+      }
+      saveTasks(id, doc)
+      event(id, 'delivery.recorded', { task: task.id, attempt: attempt.id, kind: field, state })
+      return { task: task.id, attempt: attempt.id, delivery: attempt[field] }
+    })
+  }
+
+  /**
+   * B-15: the dispatcher gave up on this attempt. A permanent failure has to
+   * become a terminal state with a report, otherwise the queue retries it
+   * forever and the lead never hears about it.
+   */
+  function failAttempt(input = {}) {
+    const id = projectIdOf(input.project)
+    return withLock(id, () => {
+      const doc = readTasks(id)
+      const task = findTask(doc, taskIdOf(input.task))
+      const attempt = attemptOf(task, input.attempt)
+      if (attempt.state !== 'queued' && attempt.state !== 'running' && attempt.state !== 'waiting') {
+        return { task, attempt, changed: false }
+      }
+      const at = soon()
+      const summary = collapse(input.reason).slice(0, LIMITS.summary) || 'the dispatcher could not reach this member'
+      attempt.state = 'failed'
+      attempt.endedAt = at
+      attempt.report = { state: 'failed', summary, at }
+      task.status = 'failed'
+      task.updatedAt = at
+      saveTasks(id, doc)
+      event(id, 'attempt.failed', { task: task.id, attempt: attempt.id, reason: summary })
+      return { task, attempt, changed: true }
     })
   }
 
@@ -721,6 +911,8 @@ export function createTeam(options = {}) {
   function recoverStale(now = Date.now()) {
     let recovered = 0
     for (const row of listProjects()) {
+      // A-11: an archived project is frozen; restarting must not rewrite it.
+      if (row.status !== 'active') continue
       const doc = readTasks(row.id)
       let changed = false
       for (const task of doc.tasks) {
@@ -782,6 +974,8 @@ export function createTeam(options = {}) {
     pendingDispatches,
     pendingRelays,
     markRelayed,
+    recordDelivery,
+    failAttempt,
     recoverStale,
   }
 }

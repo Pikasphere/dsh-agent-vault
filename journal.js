@@ -20,27 +20,46 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { jsonWithin, writeAtomic } from './fs-atomic.js'
 import { MemoryError } from './store.js'
 
 const AGENT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/
 const ENTRY_ID = /^j-[a-z0-9]{4,16}$/
 const MAX_TEXT = 20000
+const META_LIMIT = 4096
+const META_DEPTH = 8
 
 function collapse(text) {
   return String(text ?? '').replace(/\s+/g, ' ').trim()
 }
 
-function writeAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const temp = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(temp, text, 'utf8')
-  fs.renameSync(temp, file)
+/**
+ * A crash between two appends leaves a half-written line with no trailing
+ * newline. The next `append` would glue its record onto that fragment, and the
+ * pair is unreadable — a single torn tail takes the following record with it.
+ * Repair the tail before appending: one extra newline starts the next record
+ * on its own line.
+ */
+function ensureTrailingNewline(file) {
+  const fd = fs.openSync(file, 'a+')
+  try {
+    const { size } = fs.fstatSync(fd)
+    if (size === 0) return
+    const byte = Buffer.alloc(1)
+    fs.readSync(fd, byte, 0, 1, size - 1)
+    if (byte[0] !== 0x0a) fs.writeSync(fd, '\n')
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 export function createJournals(options = {}) {
   const root = path.resolve(options.rootDir || '.')
   const dir = path.join(root, 'journal')
   const checkpointDir = path.join(root, 'checkpoints')
+  // One full-file probe per agent per process is enough: the notes file cannot
+  // grow new checkpoint rows after the split (checkpoints go to their own file).
+  const splitChecked = new Set()
 
   function fileOf(agentId) {
     const key = String(agentId ?? '')
@@ -78,10 +97,11 @@ export function createJournals(options = {}) {
 
   /**
    * Move checkpoints out of a pre-2.0 journal file. Idempotent: once the notes
-   * file holds no checkpoint rows there is nothing left to do, so it costs one
-   * string probe per touch.
+   * file holds no checkpoint rows there is nothing left to do, and the
+   * per-process mark keeps later writes from re-reading the whole file.
    */
   function splitCheckpoints(agentId) {
+    if (splitChecked.has(agentId)) return
     const notesFile = fileOf(agentId)
     let raw = ''
     try {
@@ -89,7 +109,10 @@ export function createJournals(options = {}) {
     } catch {
       return
     }
-    if (!raw.includes('"kind":"checkpoint"')) return
+    if (!raw.includes('"kind":"checkpoint"')) {
+      splitChecked.add(agentId)
+      return
+    }
     const notes = []
     const checkpoints = []
     for (const line of raw.split(/\r?\n/)) {
@@ -103,18 +126,20 @@ export function createJournals(options = {}) {
       }
       ;(kind === 'checkpoint' ? checkpoints : notes).push(`${text}\n`)
     }
-    if (checkpoints.length === 0) return
-    const checkpointFile = checkpointFileOf(agentId)
-    const existing = (() => {
-      try {
-        const text = fs.readFileSync(checkpointFile, 'utf8')
-        return text === '' || text.endsWith('\n') ? text : `${text}\n`
-      } catch {
-        return ''
-      }
-    })()
-    writeAtomic(checkpointFile, `${existing}${checkpoints.join('')}`)
-    writeAtomic(notesFile, notes.join(''))
+    if (checkpoints.length > 0) {
+      const checkpointFile = checkpointFileOf(agentId)
+      const existing = (() => {
+        try {
+          const text = fs.readFileSync(checkpointFile, 'utf8')
+          return text === '' || text.endsWith('\n') ? text : `${text}\n`
+        } catch {
+          return ''
+        }
+      })()
+      writeAtomic(checkpointFile, `${existing}${checkpoints.join('')}`)
+      writeAtomic(notesFile, notes.join(''))
+    }
+    splitChecked.add(agentId)
   }
 
   function readAll(agentId) {
@@ -216,11 +241,18 @@ export function createJournals(options = {}) {
       text,
     }
     if (input.meta !== undefined && input.meta !== null && typeof input.meta === 'object') {
+      if (!jsonWithin(input.meta, META_LIMIT, META_DEPTH)) {
+        throw new MemoryError(
+          'meta-too-large',
+          `journal meta must serialize within ${META_LIMIT} bytes and ${META_DEPTH} levels`,
+        )
+      }
       entry.meta = input.meta
     }
     splitCheckpoints(agentId)
     const target = kind === 'checkpoint' ? checkpointFileOf(agentId) : fileOf(agentId)
     fs.mkdirSync(path.dirname(target), { recursive: true })
+    ensureTrailingNewline(target)
     fs.appendFileSync(target, `${JSON.stringify(entry)}\n`, 'utf8')
     return { id: entry.id, at: entry.at, kind, title: entry.title, chars: text.length }
   }
@@ -229,15 +261,36 @@ export function createJournals(options = {}) {
     const agentId = String(input.id ?? '')
     const entryId = String(input.entry ?? '')
     if (!ENTRY_ID.test(entryId)) throw new MemoryError('bad-entry', `invalid entry id: ${entryId || '(empty)'}`)
-    const all = readAll(agentId)
-    const kept = all.filter(entry => entry.id !== entryId)
-    if (kept.length === all.length) throw new MemoryError('no-entry', `no journal entry "${entryId}"`)
-    const notes = kept.filter(entry => (entry.kind ?? 'note') !== 'checkpoint')
-    const checkpoints = kept.filter(entry => (entry.kind ?? 'note') === 'checkpoint')
-    writeAtomic(fileOf(agentId), notes.map(entry => `${JSON.stringify(entry)}\n`).join(''))
-    if (checkpoints.length > 0 || fs.existsSync(checkpointFileOf(agentId))) {
-      writeAtomic(checkpointFileOf(agentId), checkpoints.map(entry => `${JSON.stringify(entry)}\n`).join(''))
+    splitCheckpoints(agentId)
+    let removed = false
+    for (const file of [fileOf(agentId), checkpointFileOf(agentId)]) {
+      let raw = ''
+      try {
+        raw = fs.readFileSync(file, 'utf8')
+      } catch {
+        continue
+      }
+      let touched = false
+      const kept = []
+      for (const line of raw.split(/\r?\n/)) {
+        if (line.trim() === '') continue
+        try {
+          const entry = JSON.parse(line)
+          if (entry !== null && typeof entry === 'object' && entry.id === entryId) {
+            touched = true
+            continue
+          }
+        } catch {
+          /* A torn line is not ours to delete: keep it verbatim so a later
+             crash scan can still find and isolate it. */
+        }
+        kept.push(line)
+      }
+      if (!touched) continue
+      removed = true
+      writeAtomic(file, kept.length === 0 ? '' : `${kept.join('\n')}\n`)
     }
+    if (!removed) throw new MemoryError('no-entry', `no journal entry "${entryId}"`)
     return { removed: entryId }
   }
 

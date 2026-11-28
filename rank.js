@@ -118,7 +118,10 @@ export function rank(entries, query, options = {}) {
   // `at` overrides the timestamp decay uses: a note read yesterday is not as
   // stale as its write date suggests (see docs §7.4). Default stays the write time.
   const at = options.at ?? (entry => entry?.at)
-  const tokens = tokenize(query)
+  // A caller may supply the token list: alias-expanded queries must not count
+  // the alias key itself towards coverage, or a synonym in the query dilutes a
+  // perfectly matching note (V4-B5).
+  const tokens = Array.isArray(options.tokens) ? options.tokens : tokenize(query)
   const rows = []
   for (const entry of entries) {
     const src = String(entry?.src ?? '')

@@ -30,6 +30,36 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { entryKey } from './graph.js'
+import { writeAtomic } from './fs-atomic.js'
+
+/**
+ * Model-file digests, keyed by path+size+mtime. The file is ~24 MB and several
+ * `createVectors` instances exist (one per conversation), so hashing it once per
+ * process is the difference between a one-off 50 ms and a hidden per-search tax.
+ */
+const MODEL_DIGESTS = new Map()
+function modelDigest(file) {
+  if (typeof file !== 'string' || file === '') return ''
+  let stat
+  try {
+    stat = fs.statSync(file)
+  } catch {
+    return ''
+  }
+  const key = `${file}:${stat.size}:${stat.mtimeMs}`
+  const cached = MODEL_DIGESTS.get(key)
+  if (cached !== undefined) return cached
+  let digest = ''
+  try {
+    digest = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+  } catch {
+    digest = ''
+  }
+  MODEL_DIGESTS.set(key, digest)
+  if (MODEL_DIGESTS.size > 4) MODEL_DIGESTS.delete(MODEL_DIGESTS.keys().next().value)
+  return digest
+}
+
 
 // `knowledge` is deliberately absent: measured 2026-10-30, embedding the 25
 // shared entries left top-1 unchanged (78.6%) while the unrelated-query cosine
@@ -111,6 +141,11 @@ export function createVectors({ rootDir, embedder = null, model = '', chunkChars
   const binPath = path.join(dir, 'vectors.bin')
   const metaPath = path.join(dir, 'vectors.json')
   const modelName = model || (embedder === null ? '' : path.basename(path.dirname(embedder.modelPath)))
+  // Identity = directory name *and* the onnx file itself. The directory name
+  // alone cannot tell a re-quantised or swapped model from the original: the
+  // old rows would be scored against the new query vectors and the ranking
+  // would be silently wrong (V4-B1).
+  const modelSha256 = embedder === null ? '' : modelDigest(embedder.modelPath)
   let lastError = ''
   let titleBlend = Math.max(0, Math.min(0.5, Number(titleWeight) || 0))
   let memory = null // {model, dim, builtAt, keys:string[], meta:[], rows:Float32Array, at:Map<entryKey, number[]>}
@@ -142,6 +177,19 @@ export function createVectors({ rootDir, embedder = null, model = '', chunkChars
     // version 1 was one row per note; the row ids and the pooling differ, so it
     // is simply stale and gets rebuilt rather than parsed.
     if (meta === null || meta.version !== 2 || meta.model !== modelName) return null
+    // A different onnx under the same directory name is a different embedding
+    // space. Treat the old rows as stale so the caller rebuilds instead of
+    // scoring old vectors against new query vectors.
+    if (modelSha256 !== '' && typeof meta.modelSha256 === 'string' && meta.modelSha256 !== '' && meta.modelSha256 !== modelSha256) {
+      lastError = 'model-changed: the onnx file no longer matches the index'
+      return null
+    }
+    // A known embedder dimension must agree with the stored rows: a partial dot
+    // product would return a plausible-looking but meaningless cosine.
+    if (embedder !== null && Number(embedder.dim) > 0 && Number(meta.dim) !== Number(embedder.dim)) {
+      lastError = `dimension-mismatch: index ${meta.dim} vs embedder ${embedder.dim}`
+      return null
+    }
     let bin
     try {
       bin = fs.readFileSync(binPath)
@@ -184,14 +232,24 @@ export function createVectors({ rootDir, embedder = null, model = '', chunkChars
     for (let i = 0; i < vectors.length; i += 1) flat.set(vectors[i], i * dim)
     io.mkdirSync(dir, { recursive: true })
     const bytes = Buffer.from(flat.buffer, flat.byteOffset, flat.byteLength)
-    const tempBin = `${binPath}.${process.pid}.tmp`
-    io.writeFileSync(tempBin, bytes)
-    io.renameSync(tempBin, binPath)
+    // The binary is written through the injected fs (the tests prove the
+    // write-failure/recovery path with it) and the metadata through the shared
+    // atomic writer. `writeAtomic` is text-only, hence the small binary helper.
+    const tempBin = `${binPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`
+    try {
+      io.writeFileSync(tempBin, bytes)
+      io.renameSync(tempBin, binPath)
+    } catch (error) {
+      try {
+        io.rmSync(tempBin, { force: true })
+      } catch {
+        /* already gone */
+      }
+      throw error
+    }
     const builtAt = new Date().toISOString()
-    const meta = { version: 2, model: modelName, dim, builtAt, sha256: digest(bytes), entries: metas }
-    const tempMeta = `${metaPath}.${process.pid}.tmp`
-    io.writeFileSync(tempMeta, `${JSON.stringify(meta, null, 2)}\n`, 'utf8')
-    io.renameSync(tempMeta, metaPath)
+    const meta = { version: 2, model: modelName, modelSha256, dim, builtAt, sha256: digest(bytes), entries: metas }
+    writeAtomic(metaPath, `${JSON.stringify(meta, null, 2)}\n`)
     memory = indexMemory({ builtAt, dim, keys, meta: metas, rows: flat })
   }
 
@@ -204,9 +262,22 @@ export function createVectors({ rootDir, embedder = null, model = '', chunkChars
    * transient disk error turned every later call into the same stale error.
    */
   function sync(entries, options = {}) {
+    const list = Array.isArray(entries) ? entries : []
+    // A bare `sync([])` means "I found nothing", which is almost never the same
+    // as "the corpus is empty": a filtered caller once wiped the whole index
+    // this way (V4-B3). Clearing is explicit — `rebuild([])` / `{ allowEmpty }`.
+    if (list.length === 0 && options.allowEmpty !== true) {
+      const current = load()
+      return Promise.resolve({
+        ...status(),
+        embedded: 0,
+        dropped: 0,
+        skipped: 'empty-list',
+      })
+    }
     const next = syncing.then(
-      () => syncInner(entries, options),
-      () => syncInner(entries, options),
+      () => syncInner(list, options),
+      () => syncInner(list, options),
     )
     syncing = next.then(
       () => undefined,
@@ -319,9 +390,17 @@ export function createVectors({ rootDir, embedder = null, model = '', chunkChars
 
   function scoreMap(entries, queryVector, weight = titleWeight) {
     const current = load()
-    if (current === null || queryVector === null) return new Map()
-    const out = new Map()
+    if (current === null || queryVector === null || queryVector === undefined) return new Map()
     const dim = current.dim
+    if (Number(queryVector.length) !== dim) {
+      lastError = `dimension-mismatch: query ${queryVector.length} vs index ${dim}`
+      return new Map()
+    }
+    if (embedder !== null && Number(embedder.dim) > 0 && Number(embedder.dim) !== dim) {
+      lastError = `dimension-mismatch: embedder ${embedder.dim} vs index ${dim}`
+      return new Map()
+    }
+    const out = new Map()
     const blend = Math.max(0, Math.min(0.5, Number(weight) || 0))
     for (const entry of entries) {
       const key = entryKey(entry)
@@ -401,7 +480,7 @@ export function createVectors({ rootDir, embedder = null, model = '', chunkChars
     } catch {
       // nothing to clear
     }
-    const result = await sync(entries)
+    const result = await sync(entries, { allowEmpty: true })
     return { ...result, builtAt: memory?.builtAt ?? '', dim: memory?.dim ?? 0 }
   }
 

@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 
-import { MAX_CHARS, SESSION_FILE, createTranscripts, redact, readRecords } from './transcripts.js'
+import { MAX_CHARS, SESSION_FILE, createTranscripts, readDetailed, readRecords, redact } from './transcripts.js'
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'vault-transcripts-'))
 const root = path.join(scratch, 'memory')
@@ -209,6 +209,112 @@ assert.ok(elapsed < 1000, `single-session rebuild ${elapsed}ms`)
   const missing = reads.ledger('session-none')
   assert.equal(missing.available, false)
   assert.equal(missing.stats.attempts, 0)
+}
+
+// ── A-04: an unsafe session id never reaches the filesystem ────────────────
+assert.deepEqual(again.messagesOf('../../etc/passwd'), [])
+assert.equal(again.read('../../x'), null)
+
+// ── A-13: decompression and file-size ceilings ─────────────────────────────
+{
+  const bombFile = path.join(sessionDir, SESSION_FILE)
+  fs.writeFileSync(bombFile, zstdCompressSync(Buffer.alloc(6 * 1024 * 1024)))
+  const limited = readDetailed(bombFile, { maxOutputLength: 1024 * 1024 })
+  assert.equal(limited.truncated, true)
+  assert.equal(limited.reason, 'max-output')
+  assert.ok(limited.bytes <= 1024 * 1024, 'the cap bounds what is materialised')
+  const tooBig = readDetailed(bombFile, { maxFileBytes: 64 })
+  assert.equal(tooBig.truncated, true)
+  assert.equal(tooBig.reason, 'file-too-large')
+  assert.deepEqual(tooBig.records, [])
+  fs.writeFileSync(bombFile, Buffer.concat(frames))
+}
+
+// ── B-29: a torn tail is reported, not just skipped ────────────────────────
+{
+  fs.writeFileSync(file, Buffer.concat([Buffer.concat(frames.slice(0, 4)), Buffer.from('garbage')]))
+  const detail = readDetailed(file)
+  assert.equal(detail.records.length, 4)
+  assert.equal(detail.truncated, true)
+  assert.equal(detail.reason, 'trailing-garbage')
+  assert.ok(detail.tail > 0)
+  const report = []
+  const warned = createTranscripts({
+    rootDir: root,
+    sessionsRoot: sessions,
+    store: { listBindings: () => bindings },
+    warn: (id, issue) => report.push([id, issue]),
+  })
+  const row = warned.list('demo-agent').find(item => item.sessionId === sessionId)
+  assert.equal(row.truncated, true)
+  assert.ok(report.length >= 1 && report[0][1] === 'trailing-garbage')
+  // A file above the size ceiling is still listed (as unreadable), not hidden.
+  const capped = createTranscripts({
+    rootDir: root,
+    sessionsRoot: sessions,
+    store: { listBindings: () => bindings },
+    maxFileBytes: 8,
+  })
+  const oversized = capped.list('demo-agent').find(item => item.sessionId === sessionId)
+  assert.ok(oversized, 'an unreadable session is still listed')
+  assert.equal(oversized.truncated, true)
+  assert.equal(oversized.reason, 'file-too-large')
+  // A corrupt first frame is reported, not silently turned into "empty session".
+  const corrupt = Buffer.from(frames[0])
+  corrupt[corrupt.length - 3] ^= 0xff
+  fs.writeFileSync(file, corrupt)
+  const bad = readDetailed(file)
+  assert.equal(bad.truncated, true)
+  assert.equal(bad.reason, 'decompress-error')
+  assert.equal(bad.records.length, 0)
+  const badRow = createTranscripts({ rootDir: root, sessionsRoot: sessions, store: { listBindings: () => bindings } })
+    .list('demo-agent')
+    .find(item => item.sessionId === sessionId)
+  assert.equal(badRow.truncated, true, 'an unreadable session is listed as truncated')
+  fs.writeFileSync(file, Buffer.concat(frames))
+}
+
+// ── B-26: a new session directory is picked up without a new instance ──────
+{
+  const secondId = 'session-22222222-3333-4444-5555-666666666666'
+  const secondDir = path.join(workspace, secondId)
+  fs.mkdirSync(secondDir, { recursive: true })
+  fs.writeFileSync(path.join(secondDir, SESSION_FILE), Buffer.concat(frames))
+  bindings.push({ sessionId: secondId, agentId: 'demo-agent' })
+  const listed = again.list('demo-agent').map(item => item.sessionId)
+  assert.ok(listed.includes(secondId), 'the locate index notices a new session directory')
+  fs.rmSync(secondDir, { recursive: true, force: true })
+  bindings.pop()
+}
+
+// ── A-13: the parse cache is an LRU with a session bound, not a growing map ─
+{
+  const ids = [
+    'session-33333333-4444-5555-6666-777777777777',
+    'session-44444444-5555-6666-7777-888888888888',
+  ]
+  for (const id of ids) {
+    const folder = path.join(workspace, id)
+    fs.mkdirSync(folder, { recursive: true })
+    fs.writeFileSync(path.join(folder, SESSION_FILE), Buffer.concat(frames))
+    bindings.push({ sessionId: id, agentId: 'demo-agent' })
+  }
+  const bounded = createTranscripts({
+    rootDir: root,
+    sessionsRoot: sessions,
+    store: { listBindings: () => bindings },
+    maxCachedSessions: 1,
+    maxCachedChars: 24_000_000,
+  })
+  bounded.messagesOf(sessionId)
+  bounded.messagesOf(ids[0])
+  bounded.messagesOf(ids[1])
+  assert.equal(bounded.cacheStats().sessions, 1, 'the cache never grows past its session bound')
+  assert.ok(bounded.cacheStats().chars >= 0)
+  for (const id of ids) {
+    fs.rmSync(path.join(workspace, id), { recursive: true, force: true })
+    bindings.pop()
+  }
 }
 
 fs.rmSync(scratch, { recursive: true, force: true })

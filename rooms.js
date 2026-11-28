@@ -15,28 +15,38 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { isPlainObject, jsonWithin, readJson, writeAtomic } from './fs-atomic.js'
 import { MemoryError } from './store.js'
 
 const ROOM_ID = /^r-[a-z0-9]{4,12}$/
+const AGENT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/
 const MAX_TEXT = 20000
-
-function readJson(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch {
-    return fallback
-  }
-}
-
-function writeAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const temp = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(temp, text, 'utf8')
-  fs.renameSync(temp, file)
-}
+const MAX_MEMBERS = 50
+const EXTRA_LIMIT = 4096
+const EXTRA_DEPTH = 8
 
 function collapse(text) {
   return String(text ?? '').replace(/\s+/g, ' ').trim()
+}
+
+function memberId(value) {
+  const key = String(value ?? '')
+  if (!AGENT_ID.test(key)) throw new MemoryError('bad-member', `invalid agent id: ${JSON.stringify(key)}`)
+  return key
+}
+
+/** See journal.js: a torn tail would swallow the next appended message. */
+function ensureTrailingNewline(file) {
+  const fd = fs.openSync(file, 'a+')
+  try {
+    const { size } = fs.fstatSync(fd)
+    if (size === 0) return
+    const byte = Buffer.alloc(1)
+    fs.readSync(fd, byte, 0, 1, size - 1)
+    if (byte[0] !== 0x0a) fs.writeSync(fd, '\n')
+  } finally {
+    fs.closeSync(fd)
+  }
 }
 
 export function createRooms(options = {}) {
@@ -54,7 +64,7 @@ export function createRooms(options = {}) {
   function requireRoom(id) {
     const key = String(id ?? '')
     if (!ROOM_ID.test(key)) throw new MemoryError('bad-room', `invalid room id: ${key || '(empty)'}`)
-    const room = readJson(roomFile(key), undefined)
+    const room = readJson(roomFile(key), undefined, { validate: isPlainObject })
     if (room === undefined) throw new MemoryError('no-room', `unknown room: ${key}`)
     return room
   }
@@ -93,7 +103,7 @@ export function createRooms(options = {}) {
     const rooms = []
     for (const entry of names) {
       if (!entry.isDirectory() || !ROOM_ID.test(entry.name)) continue
-      const room = readJson(roomFile(entry.name), undefined)
+      const room = readJson(roomFile(entry.name), undefined, { validate: isPlainObject })
       if (room === undefined) continue
       const messages = readMessages(room.id)
       const last = messages.length > 0 ? messages[messages.length - 1] : undefined
@@ -142,18 +152,24 @@ export function createRooms(options = {}) {
 
   function setMembers(input = {}) {
     const room = requireRoom(input.id)
-    const wanted = Array.isArray(input.members) ? input.members.map(item => String(item ?? '')).filter(Boolean) : []
-    const next = { ...room, members: [...new Set(wanted)] }
+    const wanted = Array.isArray(input.members) ? input.members.map(memberId) : []
+    const unique = [...new Set(wanted)]
+    if (unique.length > MAX_MEMBERS) {
+      throw new MemoryError('too-many-members', `a room holds at most ${MAX_MEMBERS} members`)
+    }
+    const next = { ...room, members: unique }
     save(next)
     return next
   }
 
   function join(input = {}) {
     const room = requireRoom(input.id)
-    const member = String(input.member ?? '')
-    if (member === '') throw new MemoryError('bad-member', 'member id required')
+    const member = memberId(input.member)
     const members = Array.isArray(room.members) ? room.members : []
     if (members.includes(member)) return room
+    if (members.length >= MAX_MEMBERS) {
+      throw new MemoryError('too-many-members', `a room holds at most ${MAX_MEMBERS} members`)
+    }
     const next = { ...room, members: [...members, member] }
     save(next)
     return next
@@ -227,10 +243,18 @@ export function createRooms(options = {}) {
     // Callers may attach derived facts (such as the agents a mention reached);
     // the transcript's own fields are never overridable.
     const extra = input.extra !== null && typeof input.extra === 'object' ? input.extra : {}
+    if (!jsonWithin(extra, EXTRA_LIMIT, EXTRA_DEPTH)) {
+      throw new MemoryError(
+        'extra-too-large',
+        `message extra must serialize within ${EXTRA_LIMIT} bytes and ${EXTRA_DEPTH} levels`,
+      )
+    }
     for (const [key, value] of Object.entries(extra)) {
       if (key === 'id' || key === 'at' || key === 'from' || key === 'text') continue
       message[key] = value
     }
+    fs.mkdirSync(path.dirname(messagesFile(room.id)), { recursive: true })
+    ensureTrailingNewline(messagesFile(room.id))
     fs.appendFileSync(messagesFile(room.id), `${JSON.stringify(message)}\n`, 'utf8')
     return message
   }

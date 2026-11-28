@@ -32,6 +32,8 @@ import { createTranscripts } from './transcripts.js'
 import { createEmbedder } from './embed.js'
 import { createVectors } from './vectors.js'
 import { createAccess } from './access.js'
+import { assertSessionId, safeChild } from './safe-path.js'
+import { writeAtomic } from './fs-atomic.js'
 
 export const SOURCES = ['journal', 'log', 'knowledge', 'session']
 export const DEFAULT_BOOST = { journal: 1, log: 1, knowledge: 0.8, session: 0.9, room: 0.7, checkpoint: 0 }
@@ -612,16 +614,60 @@ export function createRecall(options = {}) {
   }
 
   /**
+   * Cheap "has the vector corpus changed?" stamp: the size+mtime of every
+   * journal and log file, plus the two settings that change the row layout.
+   * Search used to re-read and sha256 all 28 MB of text on every query; a few
+   * stat calls answer the same question (V4-B3).
+   */
+  let lastVectorStamp = ''
+  function vectorCorpusStamp(settings) {
+    const parts = []
+    for (const vault of store.state().vaults) {
+      const journal = statOf(journals.fileOf(vault.id))
+      const log = statOf(logFileOf(vault.id))
+      parts.push(`${vault.id}:${journal ? `${journal.size}:${journal.mtimeMs}` : '-'}:${log ? `${log.size}:${log.mtimeMs}` : '-'}`)
+    }
+    parts.push(`tw:${settings.titleWeight}`)
+    parts.push(`src:${settings.vectorSources.join(',')}`)
+    return parts.join('|')
+  }
+
+  async function syncVectors(force = false, settings = recallSettings()) {
+    if (vectors === null) return { skipped: true, present: false }
+    const stamp = vectorCorpusStamp(settings)
+    const status = vectors.status()
+    if (!force && status.present === true && stamp === lastVectorStamp) {
+      return { skipped: 'unchanged', ...status }
+    }
+    const result = await vectors.sync(vectorEntries())
+    lastVectorStamp = stamp
+    return result
+  }
+
+  /**
    * Drop a conversation's vectors. Called when the conversation is strongly
    * archived: the transcript is gone from the workspace, so keeping a
    * second, searchable copy of it would quietly outlive the archive itself.
    * Only the index is deleted — the session log and journal stay untouched.
    */
   function forgetSession(sessionId) {
-    const key = String(sessionId ?? '')
-    if (key === '') return { removed: false }
+    const raw = String(sessionId ?? '')
+    if (raw === '') return { removed: false }
+    // The id reaches `rmSync(recursive)`: validate its shape *and* prove the
+    // resolved path is inside the index before touching the disk (V4-A1).
+    let key
+    try {
+      key = assertSessionId(raw)
+    } catch {
+      return { removed: false }
+    }
+    let dir
+    try {
+      dir = safeChild(root, 'index', 'sessions', key)
+    } catch {
+      return { removed: false }
+    }
     sessionStores.delete(key)
-    const dir = path.join(root, 'index', 'sessions', key)
     let removed = false
     try {
       if (fs.existsSync(dir)) {
@@ -643,15 +689,22 @@ export function createRecall(options = {}) {
   const sessionStores = new Map()
   function vectorsForSession(sessionId) {
     if (sessionId === '') return null
-    const cached = sessionStores.get(sessionId)
+    const key = assertSessionId(sessionId)
+    const cached = sessionStores.get(key)
     if (cached !== undefined) return cached
+    let rootDir
+    try {
+      rootDir = safeChild(root, 'index', 'sessions', key)
+    } catch {
+      return null
+    }
     const created = createVectors({
-      rootDir: path.join(root, 'index', 'sessions', sessionId),
+      rootDir,
       embedder,
       model: options.model,
       sources: ['session'],
     })
-    sessionStores.set(sessionId, created)
+    sessionStores.set(key, created)
     return created
   }
 
@@ -789,12 +842,25 @@ export function createRecall(options = {}) {
     const mode = MODES.includes(input.mode) ? input.mode : settings.mode
     const hybrid = mode === 'hybrid' && vectors !== null
     const tokens = tokenize(query)
+    // Alias keys are query scaffolding, not evidence: counting them towards
+    // coverage made a note that matched every *real* term score 1/7.5 just
+    // because the query also named a synonym (V4-B5). Expand first, then rank
+    // the query without the keys the alias table contributed.
+    const aliasRows = aliases.expandQuery(query)
+    const aliasTokens = new Set()
+    for (const alias of aliasRows) {
+      for (const token of tokenize(alias.key)) aliasTokens.add(token)
+    }
+    const scoringTokens = aliasTokens.size === 0 ? tokens : tokens.filter(token => !aliasTokens.has(token))
     // Folded archives are verbatim conversation spans, and the session layer
     // already indexes those spans end to end. Returning both shows the same
     // material twice — once as a raw dump — so archives stay out of recall
     // unless the caller asks for them (the panel's "read the raw fold" view).
     const withArchives = input.includeArchives === true
     const sessionId = String(input.sessionId ?? '')
+    // Reject a hostile/typo id once, at the entry point: every downstream sink
+    // (session filter, per-session vectors) must only ever see a legal segment.
+    if (sessionId !== '') assertSessionId(sessionId)
     const collected = collect(agentId, source, sessionId).filter(
       entry => withArchives || entry.archive !== true,
     )
@@ -812,7 +878,7 @@ export function createRecall(options = {}) {
       (entry?.archive === true ? ARCHIVE_BOOST : 1) *
       (refs === null ? 1 : heatOf(entry, settings, refs.get(String(entry?.id ?? '')) ?? 0))
     const when = entry => (settings.heat > 0 ? referenceTime(entry) : entry?.at)
-    const rows = rank(entries, query, { boost, at: when })
+    const rows = rank(entries, query, { boost, at: when, tokens: scoringTokens })
 
     const byKey = new Map(entries.map(entry => [entryKey(entry), entry]))
     const scores = new Map()
@@ -825,15 +891,23 @@ export function createRecall(options = {}) {
     // An alias is a hand-written equivalence: "vault 插件" means `dsh-agent-vault`.
     // Entries it turns up enter as weaker seeds, and lexical hits it confirms
     // get a nudge, mirroring §6.5's "seed weight ×1.2".
-    for (const alias of aliases.expandQuery(query)) {
+    // One target is expanded once and one entry is nudged at most once: the old
+    // loop multiplied per alias *row*, so three keys pointing at the same note
+    // scored ×1.2³ = 1.728 (V4-B5).
+    const expandedTargets = new Set()
+    const nudged = new Set()
+    for (const alias of aliasRows) {
+      if (expandedTargets.has(alias.target)) continue
+      expandedTargets.add(alias.target)
       for (const row of rank(entries, alias.target, { boost, at: when })) {
         const key = entryKey(row.entry)
         const known = scores.get(key)
         if (known === undefined) {
           scores.set(key, row.score * 0.5)
           reason.set(key, { via: 'alias', why: { hub: alias.key, edge: 'alias', weight: 1.2 } })
-        } else if (reason.get(key).via === 'lexical') {
+        } else if (reason.get(key).via === 'lexical' && !nudged.has(key)) {
           scores.set(key, known * 1.2)
+          nudged.add(key)
         }
       }
     }
@@ -864,16 +938,16 @@ export function createRecall(options = {}) {
     let sims = new Map()
     if (useSemantic && query !== '') {
       vectors.setTitleWeight(settings.titleWeight)
-      await vectors.sync(vectorEntries())
+      await syncVectors(false, settings)
       sims = await vectors.score(collect(agentId, '', sessionId), query)
       if (sessionId !== '' && settings.vectorSources.includes('session')) {
         const scoped = collect(agentId, 'session', sessionId)
         if (scoped.length > 0) {
-          const store = vectorsForSession(sessionId)
-          if (store !== null) {
+          const scopedStore = vectorsForSession(sessionId)
+          if (scopedStore !== null) {
             vectors.setSources(['journal', 'log'])
-            await store.sync(scoped)
-            const extra = await store.score(scoped, query)
+            await scopedStore.sync(scoped)
+            const extra = await scopedStore.score(scoped, query)
             for (const [key, value] of extra) {
               const previous = sims.get(key)
               if (previous === undefined || value > previous) sims.set(key, value)
@@ -988,10 +1062,7 @@ export function createRecall(options = {}) {
   }
 
   function writeState(state) {
-    fs.mkdirSync(indexDir, { recursive: true })
-    const temp = `${statePath}.${process.pid}.tmp`
-    fs.writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, 'utf8')
-    fs.renameSync(temp, statePath)
+    writeAtomic(statePath, `${JSON.stringify(state, null, 2)}\n`)
   }
 
   function readState() {
@@ -1027,6 +1098,7 @@ export function createRecall(options = {}) {
     if (vectors !== null) {
       try {
         const built = await vectors.rebuild(all)
+        lastVectorStamp = vectorCorpusStamp(recallSettings())
         semantic = { model: vectors.status().model, dim: built.dim, count: built.count, builtAt: built.builtAt }
       } catch (error) {
         semantic = { model: vectors.status().model, error: String(error?.message ?? error) }
@@ -1085,7 +1157,7 @@ export function createRecall(options = {}) {
     if (touchTimer !== null) return
     touchTimer = setTimeout(() => {
       touchTimer = null
-      vectors.sync(vectorEntries()).catch(error => {
+      syncVectors().catch(error => {
         embedderError = String(error?.message ?? error)
       })
     }, 1200)
@@ -1097,7 +1169,7 @@ export function createRecall(options = {}) {
     const result = await warm()
     if (!result.ok) return result
     try {
-      await vectors.sync(vectorEntries())
+      await syncVectors(true)
       return { ok: true, dim: result.dim, ...vectors.status() }
     } catch (error) {
       return { ok: false, error: String(error?.message ?? error) }

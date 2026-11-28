@@ -19,6 +19,16 @@ assert.deepEqual(relativeWords(''), [])
 assert.deepEqual(relativeWords(null), [])
 // de-duplicated, capped
 assert.deepEqual(relativeWords('今天 今天 昨天 明天 后天 大后天', 3), ['今天', '昨天', '明天'])
+// long words win: 大前天 must not also report 前天, 上上周 must not report 上周
+assert.deepEqual(relativeWords('大前天改完了'), ['大前天'])
+assert.deepEqual(relativeWords('上上周和前天都在调'), ['前天', '上上周'])
+assert.deepEqual(relativeWords('大后天见'), ['大后天'])
+// but a shorter word outside the longer one still counts
+assert.deepEqual(relativeWords('大前天改完，昨天又看了一眼'), ['昨天', '大前天'])
+const noDupHint = timeHint('大前天下午改完的', now)
+assert.ok(noDupHint !== null)
+assert.match(noDupHint, /（大前天）/)
+assert.ok(!noDupHint.includes('、前天'), 'the hint does not repeat the embedded word')
 
 // ── hint or silence ─────────────────────────────────────────────────────────
 const hint = timeHint('今天下午把分块嵌入接完了', now)

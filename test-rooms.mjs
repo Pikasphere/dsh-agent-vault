@@ -65,5 +65,44 @@ assert.throws(
   error => error instanceof MemoryError && error.code === 'bad-room',
 )
 
+// a torn tail must not swallow the next message
+{
+  const torn = rooms.create({ name: '撕裂' })
+  fs.appendFileSync(path.join(scratch, 'mem', 'rooms', torn.id, 'messages.jsonl'), '{"id":"m-half', 'utf8')
+  rooms.say({ id: torn.id, text: 'after the tear', from: { kind: 'agent', id: 'alpha', name: 'Alpha' } })
+  const read = rooms.read({ id: torn.id })
+  assert.equal(read.total, 1, 'the new message parses even though the tail was torn')
+  assert.equal(read.messages[0].text, 'after the tear')
+}
+
+// members are agent ids: validated, de-duplicated and bounded
+{
+  const memberRoom = rooms.create({ name: '成员' })
+  const next = rooms.setMembers({ id: memberRoom.id, members: ['alpha', 'alpha', 'beta'] })
+  assert.deepEqual(next.members, ['alpha', 'beta'])
+  assert.throws(
+    () => rooms.setMembers({ id: memberRoom.id, members: ['../evil'] }),
+    error => error instanceof MemoryError && error.code === 'bad-member',
+  )
+  assert.throws(
+    () => rooms.join({ id: memberRoom.id, member: 'Not An Id' }),
+    error => error instanceof MemoryError && error.code === 'bad-member',
+  )
+  const many = Array.from({ length: 51 }, (_, index) => `agent-${index}`)
+  assert.throws(
+    () => rooms.setMembers({ id: memberRoom.id, members: many }),
+    error => error instanceof MemoryError && error.code === 'too-many-members',
+  )
+}
+
+// message extra is bounded too: it cannot smuggle a blob past the text quota
+{
+  const extraRoom = rooms.create({ name: '附件' })
+  assert.throws(
+    () => rooms.say({ id: extraRoom.id, text: 'ok', extra: { blob: 'x'.repeat(5000) } }),
+    error => error instanceof MemoryError && error.code === 'extra-too-large',
+  )
+}
+
 fs.rmSync(scratch, { recursive: true, force: true })
 console.log('ALL ROOM TESTS PASSED')

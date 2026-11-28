@@ -1,6 +1,6 @@
 # 智能体团队与任务分配（设计稿）
 
-> 状态：**P0–P3 已实现**（2026-11-26，分支 `feat/agent-teams`）。已落地：项目/任务/分配/汇报、自动唤醒与 relay、HTTP ops 与面板团队页、讨论室 @ 派发、一人一队、项目归档、`stalePolicy: resume` 恢复注记、项目作用域知识、项目容量上限。未落地：强沙箱（非目标，见 §1.3）。日期 2026-11-25，更新 2026-11-26。
+> 状态：**P0–P3 已实现**（分支 `feat/room-ui`，2026-11-28）。已落地：项目/任务/分配/汇报、自动唤醒与 relay、HTTP ops 与面板团队页、讨论室 @ 派发、一人一队、项目归档（归档会取消未完成 attempt）、`stalePolicy: resume` 恢复注记、项目作用域知识、项目容量上限；2026-11-28 补齐 waiting 续跑（`note`）、投递记账、失败终态、@ 词边界、身份校验与排水超时。未落地：强沙箱（非目标，见 §1.3）。
 > 本文只描述设计与验收口径，落地按 §12 分期；实现见 `team/store.js`、`team/dispatch.js`、`team/room-dispatch.js` 与 `index.js` 的 `registerTeamTools`。背景研读见 `~/文档/deepseek-harness/default-workspace/superagent-原型研读.md` 与 `superagent-插件工程研读.md`。
 >
 > 一句话：团队的单位是**智能体**；项目只是把已有智能体编成「1 负责人 + N 成员」；任务由负责人分配、成员执行并汇报；子智能体直接使用 DSH 官方 `subagent`，vault 不接管。
@@ -11,14 +11,14 @@
 
 | 能力 | 现状 | 位置 |
 |---|---|---|
-| 智能体身份 | `agents.json` 注册表，每个智能体有 id/名字/短记忆 | `store.js:194` |
-| 对话绑定 | `bindings.json`：一段对话绑定一个智能体 | `store.js:196` |
-| 短记忆 | 每智能体 4K，按绑定注入 `systemPrompt.section` | `index.js:258-275` |
+| 智能体身份 | `agents.json` 注册表，每个智能体有 id/名字/短记忆 | `store.js` 的 `registry()` |
+| 对话绑定 | `bindings.json`：一段对话绑定一个智能体 | `store.js` 的 `bindings` / `setBinding` |
+| 短记忆 | 每智能体 4K，按绑定注入 `systemPrompt.section` | `index.js` 的 `buildPrompt` |
 | 共享知识库 | 全智能体共用一个库，条目记录贡献者 | `store.js`、`agent_knowledge_*` |
 | 私有日志 | 每智能体一份，只有自己能读写 | `journal.js` |
 | 讨论室 | 多智能体共享的追加式 transcript，成员可中途进出 | `rooms.js:8-13` |
 | 会话管理 | 创建会话并绑定智能体、列出/归档会话 | `index.js` 的 `agent.newSession`、`archive.set` |
-| 面板与 HTTP | `/api/agent-memory` 的 op 路由 | `index.js:1332-1384` |
+| 面板与 HTTP | `/api/agent-memory` 的 op 路由 | `index.js` 的 `handleOp` |
 
 ### 1.2 要加什么
 
@@ -72,7 +72,7 @@
 | `members` | agentId[] | 成员，不含 lead；可含 lead 以外的任意已注册智能体 |
 | `roomId` | string? | 可选，绑定讨论室；房间即该团队的任务入口（§7） |
 | `capacity` | number | 同时运行的 attempt 上限，默认 3 |
-| `status` | `active` / `archived` | 归档保留历史、释放全部成员（含 lead），并冻结新任务/新成员；不可逆 |
+| `status` | `active` / `archived` | 归档保留历史、释放全部成员（含 lead）、冻结新任务/新成员，并取消未完成 attempt（任务置 `cancelled`，事件 `project.archived` 带 `cancelled` 计数）；不可逆 |
 | `createdAt` / `updatedAt` | ISO string | |
 
 **Task**
@@ -117,7 +117,7 @@
 
 ```
 Task:    open ──assign──> assigned ──dispatch──> running
-              running ──report(waiting)──> waiting ──再dispatch──> running
+              running ──report(waiting)──> waiting ──assign(note)──> assigned（新 attempt）──> running
               running ──report(ready)────> review ──accept──> done
               running ──report(blocked/failed)──> blocked/failed ──reassign/retry──> assigned
               任意未终态 ──cancel──> cancelled
@@ -147,16 +147,16 @@ Attempt: queued ──dispatch/claim──> running ──report──> waiting/
 <memoryDir>/team/projects/<projectId>/
   project.json       项目元数据（成员、lead、容量、roomId）
   tasks.json         任务与 attempt 的物化状态（原子写）
-  events.jsonl       追加式事件流（审计与恢复依据）
+  events.jsonl       追加式事件流（审计日志；不用于 replay）
 ```
 
-事件类型：`project.created`、`member.added/removed`、`task.created`、`task.assigned`、`attempt.started`、`report.recorded`、`task.closed`、`task.cancelled`。`tasks.json` 可由 `events.jsonl` 重建（派生数据），源事件永远可读。
+事件类型：`project.created`、`project.archived`（载荷含 `cancelled` 计数）、`member.added/removed`、`task.created`、`task.assigned`（可带 `note`）、`attempt.started`、`delivery.recorded`、`attempt.failed`、`report.recorded`、`task.closed`、`task.cancelled`。**`events.jsonl` 是审计日志，不是可 replay 的事件源**：早期文档说 `tasks.json` 可由它重建，但事件不带完整的 attempt/report 细节，实际也没有重建实现；灾难恢复以 `tasks.json` 为准。
 
 ### 4.2 写入规则
 
 - **单写者**：所有 team 写入走同一个模块，`team/store.js`，不散落在工具与 HTTP 处理器里。
 - **每项目一把锁**：`withProject(projectId, fn)` 串行化读改写；Node 单线程但 async 处理器会交错，锁是 promise 链。
-- **原子写**：沿用 `store.js` 的 `writeAtomic`（临时文件 + rename）；事件追加用 `appendFileSync`。
+- **原子写**：统一走 `fs-atomic.js` 的 `writeAtomic`（pid 临时名 + fsync + rename）；事件追加用 `appendFileSync`（写前补尾换行，避免撕裂行吞掉下一条）。
 - **不引入 SQLite**：项目/任务规模是百级，vault 的哲学是「文件可手改、可备份、可迁移」；检索复用知识库。
 
 ### 4.3 恢复
@@ -181,18 +181,19 @@ Attempt: queued ──dispatch/claim──> running ──report──> waiting/
 ### 5.1 分配流程（lead 侧）
 
 ```
-team_task_assign(task, member):
+team_task_assign(task, member, note?):
   1. 校验：调用者是 lead；task 属于本项目；member 在 members 里；
-     task 未终态；项目容量未满。
+     task 未终态。
   2. 事务内：task.status=assigned，task.assignee=member；
-     新建 attempt(state=queued)；写事件 task.assigned。
+     取消旧 attempt；新建 attempt(state=queued, note?, previousQuestion?)；
+     写事件 task.assigned（带 note）。
   3. 事务后：入队 dispatch effect（key=`dispatch:${attempt.id}`）。
   4. 返回：attempt 摘要 + 当前容量。
 ```
 
 容量满时返回 `queued` 而非拒绝：任务留在 `assigned`，等槽位。
 
-容量由 dispatch 强制执行：每轮派发前数本项目的 running attempt，达到 `capacity`（1–10，默认 3）的整轮不唤醒、不记失败；任一 attempt 汇报后空出槽位，队列下一轮（或事件触发的 kick）继续派发。面板项目头显示 `已运行/上限`。
+容量由 dispatch 与 `claimTask` 双重强制执行：dispatcher 每轮数本项目的 running attempt，达到 `capacity`（1–10，默认 3）的整轮不唤醒、不记失败；成员手动 claim 时若已满返回 `capacity`（dispatcher 自己投递时用 `fromDispatch` 跳过，避免消息已发出才报错）。任一 attempt 汇报后空出槽位，队列下一轮（或事件触发的 kick）继续派发。`slots.running` 按 running **attempt** 计数（一 task 一 running attempt 时与旧值相同）。面板项目头显示 `已运行/上限`。
 
 ### 5.2 唤醒（成员侧）
 
@@ -298,14 +299,14 @@ lead 不需要主动查任务；report 与人的消息会自己到。lead 可用
 | `team_project_list` | 任意已绑定智能体 | 列出项目与任务计数 |
 | `team_member_add` / `team_member_remove` | lead | 成员增删 |
 | `team_task_create` | lead/用户 | 建任务（title、brief、acceptance、assignee 可选） |
-| `team_task_assign` | lead/用户 | 分配给成员，入队 dispatch |
+| `team_task_assign` | lead/用户 | 分配给成员并唤醒；可带 `note`（≤500 字）回答 waiting 并续跑 |
 | `team_task_report` | 成员 | 写 report，驱动状态 |
 | `team_task_list` | lead/成员 | 列表（成员只读自己的） |
 | `team_task_claim` | 成员 | 降级路径：主动领 assigned 任务 |
 | `team_task_close` | lead/用户 | 验收（done）或取消（cancelled） |
 | `team_member_status` | lead | 问 idle 成员要状态 |
 
-授权规则：所有 team 工具都要求当前会话已绑定智能体（复用 rooms/journal 的 `requireSpeaker` 逻辑，`index.js:551-560`）；lead 操作校验 `project.lead === bound`；成员操作校验 `attempt.assignee === bound`。
+授权规则：所有 team 工具都要求当前会话已绑定智能体（`index.js` 的 `requireBound`/`requireLead`）；lead 操作校验 `project.lead === bound`；成员操作校验 `attempt.assignee === bound`。
 
 ### 9.2 HTTP 与面板
 
@@ -314,7 +315,14 @@ lead 不需要主动查任务；report 与人的消息会自己到。lead 可用
 
 ### 9.3 返回形状
 
-工具返回统一 `{ ok, ... }`，错误用 `MemoryError` code（`bad-project`、`no-member`、`not-lead`、`not-assignee`、`task-closed`、`capacity`），与现有 `guard()` 一致（`index.js:292`）。
+工具返回统一 `{ ok, ... }`，错误用 `MemoryError` code（`bad-project`、`no-member`、`not-lead`、`not-assignee`、`task-closed`、`capacity`、`not-running`、`bad-delivery`、`room-bound`、`bad-session`、`not-bound`、`busy`、`not-author`），与现有 `guard()` 一致。
+
+### 9.4 安装兼容与可见性（2.2.0）
+
+- **内置团队工具被停用**：bundle patch 在 `cordis.patch.yml:18-19` 把 `tool-agent-team` 设为 `disabled: true`，团队工具唯一来自 vault。代价是宿主内置的 `team_task_get` / `team_task_update` 不再可用，vault 的 11 个 `team_*` 工具里没有同名替代（看详情用 `team_task_list` / `team_project`）。安装前请确认没有别的流程依赖这两个工具。
+- **房间是公开公告板 + 花名册**（A-03）：房间成员用于展示与 @ 派发，不是读写权限边界——`agent_room` 的 list/read 对已绑定会话开放，join/leave 是自助的。不要把房间当私密频道。
+- **roster 可见性**（B-05）：任何已绑定智能体都能通过 `team_project_list` 看到项目名、lead、成员、容量与 `roomId`；`team_task_list` 对非成员只返回项目元数据、不返回任务详情。单用户本机场景下这是有意的「发现项目」设计；多用户部署前需按成员过滤。
+- **发布状态**：仓库版本 2.2.0；npm 上仍是 2.0.5，版本号 / CHANGELOG / tag 由发布收口统一处理（见 README 安装节的版本提示）。
 
 ## 10. 并发、恢复与容量
 
@@ -339,6 +347,7 @@ lead 不需要主动查任务；report 与人的消息会自己到。lead 可用
 | P1 | 唤醒 + relay（依赖 DSH inbox API）+ 降级 claim 路径 | **已完成（2026-11-26）**：`team/dispatch.js` 用 `agent.followup` 唤醒成员、把非 progress 的 report relay 给 lead；确定性消息 id + inbox/历史检查防重投；宿主不支持 inbox 时停在 queued，claim 路径保留 |
 | P2 | HTTP ops + 面板「团队」页签 | **已完成（2026-11-26）**：面板可建项目、派任务、看报告；项目可绑定讨论室，房间页显示所属团队 |
 | P3 | 项目作用域知识、房间绑定、恢复与容量、归档 | **已完成（2026-11-26）**：讨论室 @ 派发（`team/room-dispatch.js`）、一人一队校验（`agent-busy-team`）、项目归档（`team.project.archive`）、`stalePolicy: resume` 恢复注记、知识条目 `project` 标签与过滤、容量上限（`team/slots`，dispatch 按 running 数门控，满则排队不失败）；`test-store`/`test-team`/`test-team-dispatch`/`test-room-dispatch` 覆盖 |
+| P4 | 宿主入口、权限边界与文档工程（Batch-6） | **已完成（2026-11-28）**：`sessionId` 白名单与 `safeChild`、prompt fence/属性转义/截断、昂贵 op 重入守卫、项目-房间唯一绑定、`dispose` 清理、弱归档 gate fail-closed、`team_task_assign` 描述与 `note` 参数；`test-host` 覆盖 |
 
 每期结束跑 `npm test`（现有 node 测试风格），并补 `test-team.mjs`。
 

@@ -40,16 +40,42 @@ export const RELATIVE_WORDS = [
 // against the entry date, so it counts as anchored.
 const ANCHOR = /(\d{4}-\d{2}-\d{2}|\d{4}\/\d{1,2}\/\d{1,2}|\d{1,2}月\d{1,2}[日号])/
 
-/** The relative words present in `text`, in list order, de-duplicated, capped. */
+/**
+ * The relative words present in `text`, de-duplicated, capped.
+ *
+ * Long words win: "大前天" also contains "前天", so a plain substring scan
+ * reported both and the hint read "前天、大前天". A shorter word only counts
+ * when it appears outside every occurrence of a longer word that contains it.
+ */
 export function relativeWords(text, max = 3) {
   const body = String(text ?? '')
   if (body === '') return []
   const found = []
   for (const word of RELATIVE_WORDS) {
-    if (body.includes(word) && !found.includes(word)) found.push(word)
+    if (word.length === 0) continue
+    const longer = RELATIVE_WORDS.filter(other => other !== word && other.length > word.length && other.includes(word))
+    let hit = false
+    let from = 0
+    while (!hit) {
+      const at = body.indexOf(word, from)
+      if (at < 0) break
+      if (!longer.some(other => insideLonger(body, word, at, other))) hit = true
+      else from = at + 1
+    }
+    if (hit && !found.includes(word)) found.push(word)
     if (found.length >= max) break
   }
   return found
+}
+
+function insideLonger(body, word, at, longer) {
+  let from = 0
+  for (;;) {
+    const start = body.indexOf(longer, from)
+    if (start < 0) return false
+    if (at >= start && at + word.length <= start + longer.length) return true
+    from = start + 1
+  }
 }
 
 /** Local calendar date, the anchor we ask the model to write. */

@@ -118,6 +118,11 @@ const since = await recall.search({ id: agent.id, query: 'archive', since: '2000
 assert.ok(since.total > 0)
 const future = await recall.search({ id: agent.id, query: 'archive', since: '2999-01-01T00:00:00.000Z' })
 assert.equal(future.total, 0)
+// V4-A1: a session id that would escape the index is rejected at the entry.
+await assert.rejects(
+  () => recall.search({ id: agent.id, query: 'archive', sessionId: '../../etc' }),
+  /invalid session id/,
+)
 
 // Deleting a note invalidates the cache on the next search.
 const doomed = journals.write({ id: agent.id, title: 'temporary', text: 'obsolete archive wording' })
@@ -209,6 +214,34 @@ assert.equal(recall.aliasRemove({ key: '小鲸鱼' }).removed, true)
 assert.equal(recall.aliases().table['小鲸鱼'], undefined)
 assert.equal(recall.aliasRemove({ key: '小鲸鱼' }).removed, false)
 assert.equal(recall.aliasSet({ key: '小鲸鱼', targets: [] }).targets.length, 0, 'an empty target list deletes')
+
+// V4-B5: three alias rows pointing at one target used to multiply the boost
+// (1.2^3 = 1.728). One target expands once and one entry is nudged once.
+{
+  const aliasFile = path.join(store.root, 'index', 'aliases.json')
+  const writeAliases = (table, bump) => {
+    fs.writeFileSync(aliasFile, JSON.stringify(table), 'utf8')
+    const stamp = new Date(Date.now() + 10_000 + bump * 1000)
+    fs.utimesSync(aliasFile, stamp, stamp)
+  }
+  // Heat is off here: exposure boosts make three consecutive searches differ
+  // for a reason unrelated to aliases.
+  const aliasRecall = createRecall({ rootDir: store.root, store, journals, access: false })
+  const target = journals.write({ id: agent.id, title: 'alias math', text: 'zqtoken 洪水 评估' })
+  writeAliases({}, 1)
+  const plain = await aliasRecall.search({ id: agent.id, query: 'zqtoken', expand: 0 })
+  const plainScore = plain.results.find(item => item.id === target.id)?.score
+  writeAliases({ 小鲸鱼: ['zqtoken'] }, 2)
+  const one = await aliasRecall.search({ id: agent.id, query: '小鲸鱼 zqtoken' })
+  const oneScore = one.results.find(item => item.id === target.id)?.score
+  writeAliases({ 小鲸鱼: ['zqtoken'], 鲸鱼: ['zqtoken'], 鲸: ['zqtoken'] }, 3)
+  const many = await aliasRecall.search({ id: agent.id, query: '小鲸鱼 鲸鱼 鲸 zqtoken' })
+  const manyScore = many.results.find(item => item.id === target.id)?.score
+  assert.ok(plainScore > 0 && oneScore > 0 && manyScore > 0, 'the target is found every time')
+  assert.ok(Math.abs(oneScore / plainScore - 1.2) < 0.0001, `one alias nudges by exactly 1.2 (${oneScore} / ${plainScore})`)
+  assert.equal(manyScore, oneScore, 'duplicate alias targets do not multiply')
+  writeAliases({}, 4)
+}
 
 // A memory save records the conversation it came from, so a log hit can jump back.
 store.writeMemory({ id: agent.id, content: 'the log entry remembers its session', sessionId: 'session-abcdef01' })
@@ -472,6 +505,16 @@ for (const row of (await recall.search({ id: agent.id, query: 'dsh-agent-vault',
   assert.equal(fs.existsSync(dir), false, 'vector dir deleted')
   assert.equal(recall.forgetSession('session-gone').removed, false, 'second call is a no-op')
   assert.equal(recall.forgetSession('').removed, false, 'empty id is a no-op')
+}
+
+// V4-A1: an id that escapes the index must never reach rmSync(recursive).
+{
+  const victim = path.join(scratch, 'victim')
+  fs.mkdirSync(victim, { recursive: true })
+  fs.writeFileSync(path.join(victim, 'important.txt'), 'precious')
+  assert.deepEqual(recall.forgetSession('../../../victim'), { removed: false })
+  assert.equal(fs.existsSync(path.join(victim, 'important.txt')), true, 'the escape target survives')
+  assert.deepEqual(recall.forgetSession('..'), { removed: false })
 }
 
 // A hit's evidence must come from the block that matched, and must respect a

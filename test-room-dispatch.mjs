@@ -58,6 +58,61 @@ assert.deepEqual(
 )
 assert.deepEqual(roomDispatch.mentions(rooms.requireRoom(room.id), '@alpha @Alpha @beta').map(row => row.id), ['alpha', 'beta'])
 
+// ── B-16: a mention has to stand on its own, and ＠ counts ─────────────────
+const parse = text => roomDispatch.mentions(rooms.requireRoom(room.id), text).map(row => row.id)
+assert.deepEqual(parse('foo@alpha 请看一下'), [], 'an e-mail-shaped token is not a mention')
+assert.deepEqual(parse('@AlphaBeta 你好'), [], 'a longer word is not a mention')
+assert.deepEqual(parse('见 foo@beta.com'), [], 'a domain is not a mention')
+assert.deepEqual(parse('＠alpha 看这里'), ['alpha'], 'the full-width marker works')
+assert.deepEqual(parse('（@alpha）'), ['alpha'], 'punctuation is a boundary')
+assert.deepEqual(parse('@alpha-1 不是 alpha'), [], 'a trailing word character blocks the match')
+assert.deepEqual(parse('@alphabet 和 @alpha'), ['alphabet', 'alpha'], 'the longest name still wins')
+
+// ── B-22: targets are delivered concurrently; a timeout is uncertain ───────
+const concurrentRoom = rooms.create({ name: '并发派发' })
+for (const member of ['alpha', 'beta', 'gamma']) rooms.join({ id: concurrentRoom.id, member })
+const slowCalls = []
+const startedAtByAgent = {}
+const slowDispatch = {
+  deliver: async (agentId, delivery) => {
+    slowCalls.push(agentId)
+    startedAtByAgent[agentId] = Date.now()
+    if (agentId === 'gamma') {
+      await new Promise(resolve => setTimeout(resolve, 300))
+      return { delivered: true }
+    }
+    // Long enough that a serial loop would start `beta` only after `alpha` ends.
+    await new Promise(resolve => setTimeout(resolve, 60))
+    return { delivered: true }
+  },
+}
+const concurrent = createRoomDispatch({
+  rooms,
+  store,
+  dispatch: slowDispatch,
+  deliveryTimeoutMs: 60,
+  totalBudgetMs: 1000,
+})
+const startedAt = Date.now()
+const concurrentSay = await concurrent.say({
+  id: concurrentRoom.id,
+  text: '@alpha @beta @gamma 一起看',
+  from: { kind: 'user', id: 'user', name: '我' },
+})
+const elapsed = Date.now() - startedAt
+assert.deepEqual(concurrentSay.dispatched, ['alpha', 'beta'], 'the fast targets are reported in mention order')
+assert.deepEqual(concurrentSay.uncertain, ['gamma'], 'a timeout is uncertain, not failed')
+assert.deepEqual(concurrentSay.failed, [])
+assert.equal(slowCalls.length, 3, 'all three deliveries were started')
+assert.ok(
+  Math.abs(startedAtByAgent.beta - startedAtByAgent.alpha) < 30,
+  `alpha and beta started together (${startedAtByAgent.beta - startedAtByAgent.alpha} ms apart)`,
+)
+assert.ok(elapsed < 200, `the targets ran concurrently (${elapsed} ms)`)
+const concurrentStored = rooms.read({ id: concurrentRoom.id }).messages.find(item => item.id === concurrentSay.message.id)
+assert.deepEqual(concurrentStored.dispatchUncertain, ['gamma'])
+assert.equal(concurrentStored.dispatched !== undefined, true)
+
 // ── an agent speaking never wakes another agent (no mention ping-pong) ─────
 const before = delivered.length
 const agentSpoke = await roomDispatch.say({
@@ -115,6 +170,28 @@ const mentioned = await leadDispatch.say({
   from: { kind: 'user', id: 'user', name: '我' },
 })
 assert.deepEqual(mentioned.dispatched, ['beta'])
+
+// ── B-16: an unresolved mention is not "the whole team" ───────────────────
+delivered.length = 0
+const nobody = await leadDispatch.say({
+  id: teamRoom.id,
+  text: '@unknown 你看呢',
+  from: { kind: 'user', id: 'user', name: '我' },
+})
+assert.deepEqual(nobody.dispatched, [])
+assert.equal(nobody.unresolved, true, 'an @ that resolves to nobody is not an address to the lead')
+assert.equal(delivered.length, 0, 'the lead is not woken by a mention we cannot resolve')
+const nobodyStored = rooms.read({ id: teamRoom.id }).messages.find(item => item.id === nobody.message.id)
+assert.equal(nobodyStored.unresolved, true, 'the stored message says why nothing was dispatched')
+
+// the full-width marker reaches the member on a bound team room too
+delivered.length = 0
+const wide = await leadDispatch.say({
+  id: teamRoom.id,
+  text: '＠beta 看一下',
+  from: { kind: 'user', id: 'user', name: '我' },
+})
+assert.deepEqual(wide.dispatched, ['beta'])
 
 // an agent's own message never wakes anyone, lead or member
 delivered.length = 0

@@ -12,27 +12,14 @@
  * @module archive
  */
 
-import fs from 'node:fs'
 import path from 'node:path'
 
+import { isPlainObject, readJson, writeAtomic } from './fs-atomic.js'
+import { withRootLock } from './fs-lock.js'
+import { assertSessionId } from './safe-path.js'
 import { MemoryError } from './store.js'
 
 export const ARCHIVE_LEVELS = ['weak', 'strong']
-
-function readJson(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'))
-  } catch {
-    return fallback
-  }
-}
-
-function writeAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  const temp = `${file}.${process.pid}.tmp`
-  fs.writeFileSync(temp, text, 'utf8')
-  fs.renameSync(temp, file)
-}
 
 export function createArchives(options = {}) {
   const root = path.resolve(options.rootDir || '.')
@@ -40,8 +27,10 @@ export function createArchives(options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => new Date()
 
   function all() {
-    const raw = readJson(file, {})
-    return raw && typeof raw.sessions === 'object' && raw.sessions !== null ? raw.sessions : {}
+    const raw = readJson(file, {}, {
+      validate: value => isPlainObject(value) && (value.sessions === undefined || isPlainObject(value.sessions)),
+    })
+    return isPlainObject(raw.sessions) ? raw.sessions : {}
   }
 
   function save(sessions) {
@@ -60,27 +49,28 @@ export function createArchives(options = {}) {
 
   /** Set `weak`, `strong`, or '' to forget the level. `meta` can keep cwd/title. */
   function setLevel(sessionId, level, meta = {}) {
-    const key = String(sessionId ?? '')
-    if (key === '') throw new MemoryError('bad-session', 'session id required')
+    const key = assertSessionId(sessionId)
     if (level !== '' && level !== null && level !== undefined && !ARCHIVE_LEVELS.includes(level)) {
       throw new MemoryError('bad-level', `unknown archive level: ${String(level)}`)
     }
-    const sessions = all()
-    if (level === '' || level === null || level === undefined) {
-      delete sessions[key]
-    } else {
-      const previous = sessions[key] ?? {}
-      sessions[key] = {
-        level,
-        at: now().toISOString(),
-        ...(typeof previous.cwd === 'string' && previous.cwd !== '' ? { cwd: previous.cwd } : {}),
-        ...(typeof meta.cwd === 'string' && meta.cwd !== '' ? { cwd: meta.cwd } : {}),
-        ...(typeof previous.title === 'string' && previous.title !== '' ? { title: previous.title } : {}),
-        ...(typeof meta.title === 'string' && meta.title !== '' ? { title: meta.title } : {}),
+    return withRootLock(root, () => {
+      const sessions = all()
+      if (level === '' || level === null || level === undefined) {
+        delete sessions[key]
+      } else {
+        const previous = sessions[key] ?? {}
+        sessions[key] = {
+          level,
+          at: now().toISOString(),
+          ...(typeof previous.cwd === 'string' && previous.cwd !== '' ? { cwd: previous.cwd } : {}),
+          ...(typeof meta.cwd === 'string' && meta.cwd !== '' ? { cwd: meta.cwd } : {}),
+          ...(typeof previous.title === 'string' && previous.title !== '' ? { title: previous.title } : {}),
+          ...(typeof meta.title === 'string' && meta.title !== '' ? { title: meta.title } : {}),
+        }
       }
-    }
-    save(sessions)
-    return levelOf(key)
+      save(sessions)
+      return levelOf(key)
+    })
   }
 
   return { root, file, all, levelOf, entryOf, setLevel }
