@@ -28,10 +28,10 @@ function makeHost(withInbox) {
   const sessions = new Map()
   function agentOf(sessionId) {
     if (!sessions.has(sessionId)) {
-      // The host's agent id is the agent the session is bound to, never the
-      // session id itself — the dispatcher checks that the two agree.
+      // A real host identifies an Agent by the Session that owns it: the id is
+      // the session id, not the vault's agent id.
       const agent = {
-        id: bindings.get(sessionId) ?? sessionId,
+        id: sessionId,
         inbox: { nextTurn: [], nextStep: [] },
         deliver(message) {
           delivered.push({ sessionId, id: message.id, text: message.content[0].text })
@@ -196,7 +196,9 @@ function scenario(name) {
     if (!sessions.has(sessionId)) {
       const agentId = bindings.get(sessionId) ?? sessionId
       const agent = {
-        id: agentId,
+        // The host names an Agent after its Session; the vault's agent id is
+        // only ever known to bindings.json.
+        id: sessionId,
         inbox: { nextTurn: [], nextStep: [] },
         followup(message) {
           if (typeof behaviour.onFollowup === 'function') behaviour.onFollowup(agentId, message)
@@ -321,7 +323,9 @@ async function settle(dispatch, rounds = 10) {
   assert.equal([...s.bindings.keys()].some(key => key.startsWith('sess-created')), false, 'no session was created or bound')
 }
 
-// B-18: a binding that resolves to a different agent is not used.
+// B-18: a host that answers with another Session's Agent is not used.
+// (An Agent's id is its Session id — comparing it with the vault's agent id
+// would refuse every real host and is what kept 2.2.1 deliveries queued.)
 {
   const s = scenario('binding-drift')
   const p = s.team.createProject({ name: '绑定漂移', lead: 'alpha', members: ['beta'], capacity: 2 })
@@ -329,8 +333,8 @@ async function settle(dispatch, rounds = 10) {
   const driftCtx = {
     get: name => (name === 'sessionController'
       ? {
-          // The host resolves beta's session to alpha: exactly the drift the
-          // dispatcher has to refuse.
+          // The host answers beta's bound session with a foreign Agent: exactly
+          // the drift the dispatcher has to refuse.
           resolveAgent: async () => ({ agent: { id: 'alpha', inbox: { nextTurn: [], nextStep: [] }, followup: () => {} } }),
           create: async () => ({ sessionId: 'sess-should-not-be-created' }),
         }
@@ -341,6 +345,20 @@ async function settle(dispatch, rounds = 10) {
   assert.equal(s.team.pendingDispatches().length, 1, 'the wake stays pending instead of reaching the wrong agent')
   assert.equal(s.team.project(p.id).tasks[0].status, 'assigned')
   assert.equal(s.bindings.has('sess-should-not-be-created'), false, 'the existing binding was not overwritten')
+}
+
+// A real host resolves an ordinary Session to an Agent whose id *is* the session
+// id; that must deliver. Anchoring the check on the vault's agent id instead
+// left every 2.2.1 room/team delivery queued ("the host did not deliver it").
+{
+  const s = scenario('host-identity')
+  const p = s.team.createProject({ name: '真实身份', lead: 'alpha', members: ['beta'], capacity: 2 })
+  await s.team.createTask({ project: p.id, title: 'h', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, log: () => {}, retryMs: 1 })
+  await dispatch.drain()
+  assert.equal(s.deliveries.length, 1, 'an agent named after its own session is woken')
+  assert.equal(s.deliveries[0].sessionId, 'sess-beta')
+  assert.equal(s.team.pendingDispatches().length, 0)
 }
 
 // B-15: three consecutive transport failures become a failed attempt.

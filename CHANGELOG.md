@@ -1,3 +1,13 @@
+## 2.2.2 — 2026-11-29
+
+修复 2.2.1 引入的派发回归：真实宿主上讨论室 @ 派发与团队唤醒全部未送达。
+
+### 修复
+
+- **`ensureSession` 身份校验锚点错误**：`team/dispatch.js` 复用已绑定会话时，把宿主 `resolveAgent` 返回的 `agent.id` 与 vault 的智能体 id（如 `agent-6sbx`）比较；而 DSH 的 Agent 以所属会话命名（`agent.id === session-<uuid>`），校验恒不成立，队列永远停在 pending，讨论室派发报 `the host did not deliver it`。改为核对 Agent 确实属于被绑定的会话（`agent.id === sessionId`），归属 vault 智能体仍只以 `bindings.json` 为准。
+- **新建会话同源修复**：`sessionController.create` 之后先校验再 `setBinding`，校验失败时不再留下指向错误会话的绑定。
+- **测试**：`test-team-dispatch.mjs` 的假宿主改为真实语义（`agent.id` 即会话 id），新增「真实宿主身份可投递」回归用例，漂移用例改为「宿主返回其它会话的 Agent」。
+
 ## 2.2.1 — 2026-11-28
 
 深度安全与稳定性加固，以及讨论室与侧栏体验收口。

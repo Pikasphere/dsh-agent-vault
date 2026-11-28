@@ -211,6 +211,8 @@ team_task_assign(task, member, note?):
 
 依赖 DSH 的 agent inbox API（`followup`/`steer`/`inject` + `sessionPersistence.flush`），superagent 已验证这条路径（`src/app/delivery.ts:78-85`）。
 
+**身份校验**：`ensureSession` 复用已绑定会话时，会核对宿主返回的 Agent 确实属于该会话（`agent.id === sessionId`）。DSH 的 Agent 以所属会话命名，宿主并不知道 vault 的智能体 id，所以「vault id ↔ 会话」的归属只以 `bindings.json` 为准（一个会话一行）。2.2.1 曾把 `agent.id` 与 vault 智能体 id 比较，导致真实宿主上每次投递都被判为漂移而永久排队。
+
 **降级**：若目标 profile 不提供该 API，`dispatch` 停在 `assigned`，面板标「待成员领取」；成员用 `team_task_claim` 主动领任务，claim 后写 `sessionId` 并进入 `running`。降级路径必须能独立工作，不能成为死胡同。
 
 ### 5.3 容量与优先级

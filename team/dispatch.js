@@ -193,12 +193,14 @@ export function createTeamDispatch(options = {}) {
    * The member's bound session, or (when `create` is not false) a fresh session
    * bound to it.
    *
-   * B-18: the session we resolve has to belong to the agent we are about to
-   * wake. The vault's binding and the host's session record can drift apart
-   * (a session archived and rebound, a hand-edited bindings.json), and waking
-   * the wrong conversation delivers one member's brief to another one. On a
-   * mismatch we keep the queue row pending and log — never `setBinding` over
-   * the existing binding, which would destroy the correct one.
+   * B-18: the Agent we resolve has to be the one that belongs to the Session we
+   * bound, because waking the wrong conversation delivers one member's brief to
+   * another one. The host identifies an Agent by the Session that owns it — an
+   * ordinary conversation resolves to `id === session-<uuid>`, never to the
+   * vault's agent id — so the check compares against `existing` and not against
+   * `agentId`. Ownership by a vault agent lives only in bindings.json, and
+   * bindings.json holds one row per Session, so the host cannot be asked to
+   * confirm it. A host that answers with a different Session's Agent is refused.
    *
    * The relay path passes `create: false`: a lead without a bound session stays
    * queued (docs/agent-teams.md 6.3) instead of being handed a brand-new
@@ -211,8 +213,8 @@ export function createTeamDispatch(options = {}) {
       const agent = await resolveAgent(existing)
       if (agent) {
         const resolved = String(agent.id ?? '')
-        if (resolved === agentId) return { agent, sessionId: existing }
-        log(`session ${existing} is bound to ${agentId} but resolves to agent "${resolved || '(none)'}"; keeping the task queued`)
+        if (resolved === '' || resolved === existing) return { agent, sessionId: existing }
+        log(`session ${existing} is bound to ${agentId} but resolves to agent "${resolved}"; keeping the task queued`)
         return undefined
       }
       // The bound session could not be resolved (archived, deleted, or the host
@@ -233,14 +235,15 @@ export function createTeamDispatch(options = {}) {
       const created = await controller.create({})
       const sessionId = String(created?.sessionId ?? '')
       if (sessionId === '') return undefined
-      store.setBinding({ sessionId, agentId })
       const agent = await resolveAgent(sessionId)
       const resolved = String(agent?.id ?? '')
-      if (agent && resolved !== '' && resolved !== agentId) {
-        log(`new session ${sessionId} resolves to "${resolved}", not ${agentId}; leaving it unbound for the task`)
+      if (agent && resolved !== '' && resolved !== sessionId) {
+        log(`new session ${sessionId} resolves to "${resolved}", not to its own agent; leaving it unbound for the task`)
         return undefined
       }
-      return agent ? { agent, sessionId } : undefined
+      if (!agent) return undefined
+      store.setBinding({ sessionId, agentId })
+      return { agent, sessionId }
     } catch (error) {
       log(`could not create a session for ${agentId}: ${String(error?.message ?? error)}`)
       return undefined
