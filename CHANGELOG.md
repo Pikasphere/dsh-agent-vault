@@ -1,3 +1,31 @@
+## 2.2.1 — 2026-11-28
+
+深度安全与稳定性加固，以及讨论室与侧栏体验收口。
+
+### 安全与存储一致性
+
+- **封堵 `sessionId` 路径穿越**：新增 `safe-path.js`（`assertSessionId` / `safeChild` / `expandHome`），统一校验 `store.setBinding`、`transcripts.locate`、`recall.forgetSession`/`vectorsForSession`/`search` 及宿主 `binding.set`/`archive.set`/`sessionTitleOf`/`memory.recall`；同时修复配置路径中 `~` 未展开的问题。
+- **跨进程锁与原子写**：新增 `fs-atomic.js`（pid+随机临时文件 + `fsyncSync` + rename + 失败清理，`readJson` 校验 plain-object 并隔离损坏文件为 `.corrupt-<ts>`）与 `fs-lock.js`（fd 快照 + token 校验 + 原子 rename 认领 stale 锁），消除多进程并发写丢失与锁回收 TOCTOU 竞态。
+- **JSONL 与索引健壮性**：`journal.js` 与 `rooms.js` 追加前补尾换行，`journal.remove` 保留无法解析的坏行而不吞掉后续记录；补齐 `meta`/`extra`/`members` 体积上限、`time.js` 长词优先匹配、`ensureShared` 迁移时机与 `splitCheckpoints` 进程内缓存。
+- **Prompt 边界与宿主防线**：注入 `<agent_memory>` 时中性化内嵌 `</agent_memory>` 闭合标签并转义 `vault.name` 属性；强化弱归档 gate fail-closed、昂贵操作（`reindex`/`download`/`sleep.probe`）并发重入保护、项目-房间唯一绑定校验，并在 `ctx.on('dispose')` 释放 `sleep`、定时器与派发器。
+
+### 团队状态机与派发
+
+- **状态机收口**：`claimTask` 补齐 `capacity` 门控，`reportTask` 仅允许 `running` attempt 汇报；`wake()` 解耦消息投递与状态推进，发送前落盘 `delivery.state='sending'`，`historyHolds` 区分三态避免重复投递。
+- **追问与生命周期**：`waiting` 续跑改为开新 attempt 并携带 `[Lead answer]` 与原问题；非 active 项目跳过派发/relay/恢复，`archiveProject` 取消活跃 attempt；`pendingRelays` 过滤已关闭任务与已取消 attempt；连续 3 次永久失败自动转 `failed`。
+- **房间派发与身份校验**：`ensureSession` 校验已绑定智能体身份且 relay 不隐式新建会话；`@mention` 支持前后词边界与全角 `＠` 归一化；房间多成员派发改为并发 `Promise.allSettled` + 总预算与超时 `uncertain` 标记；同步修正 `team_task_assign` 工具描述。
+
+### 检索、转录本与睡眠整理
+
+- **防 OOM 与截断可观测**：`zstd-frames.mjs` 增加逐帧解压上限，`transcripts.js` 增加单文件上限与有界 LRU 缓存，透传截断与坏帧告警；`vectors.js` 记录 `modelSha256` 并硬断言维度，`embed.js` 去重并发 `load()`，`recall.js` 修复 `sync([])` 空覆盖并加 mtime 短路、alias 按 target 去重。
+- **睡眠日志与归档防重**：`sleep.js` 改尾部读与单次 `state()` 读，skip 记录去重并轮转日志；`pending[stamp]` 持久化防重复归档与连续失败隔离；tool-call 参数截断上限提到 2000 并标注截断字数；三类触发合并 500ms 去抖。
+
+### 面板与工程
+
+- **讨论室体验（源自 `feat/room-ui`）**：独立讨论室侧栏入口与负责人徽标、成员条仅显示已加入成员并保留选择入口、成员管理改为草稿确认与独立窗口、消息自动滚底与团队列表保持滚动位置。
+- **前端健壮性**：成员管理保存打开时快照（`memberBase`）防并发覆盖，`sync()` 加重入守卫，列表重建恢复焦点，统一 `labelSep`，隐藏会话 CSS 过滤 `sessionId`，诊断上报失败退避，`escape()` 补齐单引号转义。
+- **工程与文档**：新增 `test-storage-safety.mjs`（全仓共 18 套测试）；发布流水线增加 tag 与 `package.json` 版本一致性断言；更新 `README.md`、`docs/agent-teams.md`、`docs/sessions-and-workspaces.md`。
+
 ## 2.2.0 — 2026-11-27
 
 团队从「有几个项目」变成一条流水线：项目自带讨论室，任务一分配就自动唤起成员，房间里的 @ 和「只跟团队说话」都能把活派下去。2.1.8–2.1.22 是内部迭代、当时没有逐版写 CHANGELOG，下面把它们和团队这批改动一并说完。
