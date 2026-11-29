@@ -1,3 +1,27 @@
+## 2.2.3 — 2026-11-29
+
+团队侧栏交互收口、归档会话免派发，以及侧栏隐藏会话不全的修复。
+
+### 团队侧栏与成员
+
+- **团队项目右键归档**：侧栏团队项目行右键弹出与对话列表同一套菜单，确认后调用 `team.project.archive`，成功后立即从列表移除并同步；非项目行的右键仍被吞掉，不会冒出宿主会话菜单。确认框用自建 DOM modal（侧栏在 React 面板之外，`window.confirm` 在部分内嵌 webview 会被吞）。
+- **「只显示团队项目名」紧凑视图**：团队区头部新增紧凑按钮，视图菜单同步一项；状态存入侧栏 prefs，刷新后保持。紧凑时只保留项目名行，不渲染房间行、成员行与会话子列表，头部也不再表现为可展开。
+- **成员候选过滤已在他队的智能体**：创建团队弹窗与项目页的成员列表新增 `teamMemberTaken` / `teamRosterCandidates` 判定——已作为其他 active 团队 lead 或成员的智能体不再出现；archived 团队释放成员；候选为空时显示提示而不是空行。
+
+### 派发与归档
+
+- **已归档的成员会话不再被唤醒或替换**：`ensureSession` 在复用绑定会话前先判归档（插件自身 `archive.set` 的 weak/strong 与宿主 `workspaceRegistry.archivedSessionIds` 任一命中即算，读失败 fail-closed）；命中后既不投递，也不新建替代会话——旧实现正是在这一步绕过了归档。
+- **终态与恢复**：该 queued attempt 记为 `failed` 并在 report 写明「成员会话已归档，取消归档后再指派」，不重试、不永久排队；`failed` 非终态，取消归档后重新 assign 即恢复投递（绑定不删）。relay 遇归档 lead 保持 pending；讨论室 @ 归档目标进 `dispatchFailed` 并在新字段 `dispatchArchived` 中带上会话 id 与原因，健康目标照常并发。
+
+### 侧栏与修复
+
+- **隐藏已绑定会话不全**：隐藏样式表原先取自 `/state` 的 `bindings`，而该字段为面板负载故意分页 50 条（`test-store` 有断言）；绑定超过 50 条后，最早的会话（含多个团队智能体）仍留在工作区列表。改为使用侧栏本就每 5 秒拉取、且不分页的 `bound.list` 生成样式表；新增 `hiddenBoundSessionIds` / `hiddenRowsCss`，未挂载分区或关闭开关时清空样式。
+
+### 测试
+
+- `test-client.mjs`（294 个 locale key）覆盖右键归档、紧凑视图、成员候选纯函数与隐藏会话选择器（>50 条、去重、非法 id、开关关闭、未挂载）；
+- `test-team-dispatch.mjs` / `test-room-dispatch.mjs` / `test-host.mjs` 新增归档会话不投递、取消归档恢复、讨论室目标隔离等用例；`npm test` 18 个套件全绿。
+
 ## 2.2.2 — 2026-11-29
 
 修复 2.2.1 引入的派发回归：真实宿主上讨论室 @ 派发与团队唤醒全部未送达。
