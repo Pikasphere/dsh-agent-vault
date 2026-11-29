@@ -190,6 +190,9 @@ window.__ModuleLoader__.load({
         teamArchive: '归档',
         teamArchiveConfirm: '归档项目 “{name}”？归档后它的成员可以加入其他团队。',
         teamArchived: '已归档',
+        teamNoFreeAgents: '没有可加入的智能体（都已在其他团队）',
+        teamSidebarArchive: '归档团队项目',
+        teamSidebarArchiveHint: '归档后冻结项目，成员可加入其他团队',
         roomTeam: '团队',
         roomDispatched: '已派发',
         roomDispatchFailed: '未送达',
@@ -226,6 +229,8 @@ window.__ModuleLoader__.load({
         sideCollapseAll: '全部收起',
         sideCompactAll: '只显示智能体名',
         sideCompactOff: '显示对话',
+        sideCompactTeams: '只显示团队项目名',
+        sideCompactTeamsOff: '显示成员与对话',
         sideExpandAll: '全部展开',
         archiveWeak: '归档',
         archiveStrong: '强归档',
@@ -516,6 +521,9 @@ window.__ModuleLoader__.load({
         teamArchive: 'Archive',
         teamArchiveConfirm: 'Archive project "{name}"? Its members become free to join another team.',
         teamArchived: 'archived',
+        teamNoFreeAgents: 'No agents left to add — all are in other teams',
+        teamSidebarArchive: 'Archive team project',
+        teamSidebarArchiveHint: 'Freezes the project and lets its members join another team',
         roomTeam: 'Team',
         roomDispatched: 'dispatched',
         roomDispatchFailed: 'not delivered',
@@ -552,6 +560,8 @@ window.__ModuleLoader__.load({
         sideCollapseAll: 'Collapse all',
         sideCompactAll: 'Agents only',
         sideCompactOff: 'Show conversations',
+        sideCompactTeams: 'Project names only',
+        sideCompactTeamsOff: 'Show members and conversations',
         sideExpandAll: 'Expand all',
         archiveWeak: 'archived',
         archiveStrong: 'strong archive',
@@ -813,6 +823,7 @@ window.__ModuleLoader__.load({
 .am-project-side{display:flex;flex-direction:column}
 .am-project-side-head{display:flex;align-items:center;gap:6px;width:100%;height:32px;padding:0 10px;border:0;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:13px;line-height:20px;cursor:pointer;text-align:left}
 .am-project-side-head:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.am-project-side-head.is-compact{cursor:default}
 .am-project-side-caret{width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary);transition:transform .15s var(--ds-ease-in-out)}
 .am-project-side-caret.is-open{transform:rotate(90deg)}
 .am-project-side-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1113,6 +1124,33 @@ window.__ModuleLoader__.load({
       const list = Array.isArray(projects) ? projects : []
       const project = list.find(item => item.status === 'active' && item.roomId === roomId)
       return typeof project?.lead === 'string' ? project.lead : ''
+    }
+
+    /** Whether an agent is already the lead or a member of another active
+        team. Archived projects release their people, so they do not count.
+        `exceptProjectId` keeps the current team's own roster available; the
+        caller excludes its own lead/members separately. */
+    function teamMemberTaken(projects, agentId, exceptProjectId = '') {
+      if (typeof agentId !== 'string' || agentId === '') return false
+      const list = Array.isArray(projects) ? projects : []
+      return list.some(project => {
+        if (project?.status !== 'active') return false
+        if (project.id === exceptProjectId) return false
+        if (project.lead === agentId) return true
+        return (project.members ?? []).includes(agentId)
+      })
+    }
+
+    /** Add-member candidates: agents not already taken by another active team
+        and not explicitly excluded (the current lead/members). */
+    function teamRosterCandidates(projects, agents, exceptProjectId = '', excludeIds = []) {
+      const excluded = new Set(Array.isArray(excludeIds) ? excludeIds : [])
+      return (Array.isArray(agents) ? agents : []).filter(agent => {
+        const id = agent?.id
+        if (typeof id !== 'string' || id === '') return false
+        if (excluded.has(id)) return false
+        return !teamMemberTaken(projects, id, exceptProjectId)
+      })
     }
 
     /** Membership draft compared with the room's stored member list. `join`
@@ -4290,6 +4328,13 @@ window.__ModuleLoader__.load({
           ...current,
           members: current.members.includes(id) ? current.members.filter(item => item !== id) : [...current.members, id],
         }))
+      // Member candidates are only agents no other active team owns; the
+      // current lead/members stay excluded from their own team's picker.
+      const memberCandidatesFor = (exceptProjectId, excluded) =>
+        teamRosterCandidates(state?.projects ?? [], agents, exceptProjectId, excluded)
+      const createMemberCandidates = memberCandidatesFor('', [draft.lead])
+      const addMemberCandidates =
+        project === null ? [] : memberCandidatesFor(project.id, [project.lead, ...project.members])
 
       const createProject = async () => {
         const created = await call('team.create', {
@@ -4362,7 +4407,9 @@ window.__ModuleLoader__.load({
         h('span', { className: 'am-label' }, t('teamLead')),
         h('div', { className: 'am-row' }, agents.map(agent => chip(`lead-${agent.id}`, agent.name, draft.lead === agent.id, () => setDraft(current => ({ ...current, lead: agent.id }))))),
         h('span', { className: 'am-label' }, t('teamMembers')),
-        h('div', { className: 'am-row' }, agents.filter(agent => agent.id !== draft.lead).map(agent => chip(`member-${agent.id}`, agent.name, draft.members.includes(agent.id), () => toggleDraftMember(agent.id)))),
+        createMemberCandidates.length === 0
+          ? h('p', { className: 'am-note-dim' }, t('teamNoFreeAgents'))
+          : h('div', { className: 'am-row' }, createMemberCandidates.map(agent => chip(`member-${agent.id}`, agent.name, draft.members.includes(agent.id), () => toggleDraftMember(agent.id)))),
         h(
           'div',
           { className: 'am-row' },
@@ -4410,21 +4457,28 @@ window.__ModuleLoader__.load({
             ),
             h('p', { className: 'am-note' }, `${t('teamLead')}: ${nameOf(project.lead)}`),
             h('span', { className: 'am-label' }, t('teamMembers')),
-            h(
-              'div',
-              { className: 'am-row', style: { marginBottom: '10px' } },
-              project.members.map(member =>
-                h(
-                  'span',
-                  { key: member, className: 'am-tag' },
-                  nameOf(member),
-                  h('button', { className: 'am-btn am-btn-sm am-btn-ghost', disabled: busy !== '' || project.status === 'archived', onClick: () => void removeMember(member) }, '×'),
+            project.members.length === 0 && addMemberCandidates.length === 0
+              ? null
+              : h(
+                  'div',
+                  { className: 'am-row', style: { marginBottom: '10px' } },
+                  project.members.map(member =>
+                    h(
+                      'span',
+                      { key: member, className: 'am-tag' },
+                      nameOf(member),
+                      h('button', { className: 'am-btn am-btn-sm am-btn-ghost', disabled: busy !== '' || project.status === 'archived', onClick: () => void removeMember(member) }, '×'),
+                    ),
+                  ),
+                  addMemberCandidates.map(agent =>
+                    h(
+                      'button',
+                      { key: `add-${agent.id}`, className: 'am-btn am-btn-sm am-btn-ghost', disabled: busy !== '' || project.status === 'archived', onClick: () => void addMember(agent.id) },
+                      `+ ${agent.name}`,
+                    ),
+                  ),
                 ),
-              ),
-              agents
-                .filter(agent => agent.id !== project.lead && !project.members.includes(agent.id))
-                .map(agent => h('button', { key: `add-${agent.id}`, className: 'am-btn am-btn-sm am-btn-ghost', disabled: busy !== '' || project.status === 'archived', onClick: () => void addMember(agent.id) }, `+ ${agent.name}`)),
-            ),
+            addMemberCandidates.length === 0 ? h('p', { className: 'am-note-dim' }, t('teamNoFreeAgents')) : null,
             taskOpen
               ? h(
                   'div',
@@ -4698,6 +4752,9 @@ window.__ModuleLoader__.load({
         // One switch for "agents only": every conversation row hidden, names
         // only. Persisted, because this is a working style, not a one-off.
         let compactAll = false
+        // The team block has the same working style: project names only.
+        let teamsCompact = false
+        let teamsViewOpen = false
         const prefsKey = 'agent-memory:sidebar'
         try {
           const saved = JSON.parse(window.localStorage.getItem(prefsKey) ?? '{}')
@@ -4706,12 +4763,13 @@ window.__ModuleLoader__.load({
           if (typeof saved?.sectionOpen === 'boolean') sectionOpen = saved.sectionOpen
           if (typeof saved?.teamsOpen === 'boolean') teamsOpen = saved.teamsOpen
           if (typeof saved?.compactAll === 'boolean') compactAll = saved.compactAll
+          if (typeof saved?.teamsCompact === 'boolean') teamsCompact = saved.teamsCompact
         } catch {
           /* storage can be unavailable in hardened compositions */
         }
         const savePrefs = () => {
           try {
-            window.localStorage.setItem(prefsKey, JSON.stringify({ sort: sortMode, showArchived, sectionOpen, teamsOpen, compactAll }))
+            window.localStorage.setItem(prefsKey, JSON.stringify({ sort: sortMode, showArchived, sectionOpen, teamsOpen, compactAll, teamsCompact }))
           } catch {
             /* ignore */
           }
@@ -4774,6 +4832,76 @@ window.__ModuleLoader__.load({
             ctxToast = null
           }, 2400)
         }
+
+        // The sidebar lives outside the React panel, so it cannot borrow the
+        // panel's modal. Keep the same promise shape and CSS classes here:
+        // window.confirm() is silently dropped by some embedded webviews.
+        let confirmMask = null
+        let confirmResolve = null
+        let confirmKeys = null
+        const settleSidebarConfirm = ok => {
+          if (confirmResolve === null) return
+          const resolve = confirmResolve
+          confirmResolve = null
+          if (confirmKeys !== null) {
+            window.removeEventListener('keydown', confirmKeys, true)
+            confirmKeys = null
+          }
+          if (confirmMask !== null) {
+            confirmMask.remove()
+            confirmMask = null
+          }
+          resolve(ok)
+        }
+        const askConfirm = text =>
+          new Promise(resolve => {
+            settleSidebarConfirm(false)
+            confirmResolve = resolve
+            const mask = document.createElement('div')
+            mask.className = 'am-modal-mask'
+            const modal = document.createElement('div')
+            modal.className = 'am-modal'
+            modal.setAttribute('role', 'dialog')
+            modal.setAttribute('aria-modal', 'true')
+            const message = document.createElement('p')
+            message.className = 'am-modal-text'
+            message.textContent = text
+            const actions = document.createElement('div')
+            actions.className = 'am-modal-actions'
+            const cancel = document.createElement('button')
+            cancel.type = 'button'
+            cancel.className = 'am-btn am-btn-sm'
+            cancel.textContent = t('confirmCancel')
+            cancel.addEventListener('click', () => settleSidebarConfirm(false))
+            const okButton = document.createElement('button')
+            okButton.type = 'button'
+            okButton.className = 'am-btn am-btn-sm am-btn-primary'
+            okButton.textContent = t('archiveDo')
+            okButton.addEventListener('click', () => settleSidebarConfirm(true))
+            actions.append(cancel, okButton)
+            modal.append(message, actions)
+            mask.appendChild(modal)
+            mask.addEventListener('mousedown', event => {
+              if (event.target === mask) settleSidebarConfirm(false)
+            })
+            document.body.appendChild(mask)
+            confirmMask = mask
+            confirmKeys = event => {
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                settleSidebarConfirm(false)
+              } else if (event.key === 'Enter') {
+                event.preventDefault()
+                settleSidebarConfirm(true)
+              }
+            }
+            window.addEventListener('keydown', confirmKeys, true)
+            try {
+              okButton.focus()
+            } catch {
+              /* focus can be refused while the panel repaints */
+            }
+          })
 
         const closeContextMenu = () => {
           if (ctxDetach !== null) {
@@ -5217,8 +5345,14 @@ window.__ModuleLoader__.load({
             `<button type="button" class="am-side-agents-title" data-action="panel" title="${escape(t('sidebarPanel'))}">${escape(t('teamProjects'))}</button>` +
             `<span class="am-side-agents-count" title="0">0</span>` +
             `<span class="am-side-agents-actions">` +
+            `<button type="button" class="am-side-icon-btn am-side-compact-btn" data-action="compact-teams" aria-pressed="false" title="${escape(t('sideCompactTeams'))}" aria-label="${escape(t('sideCompactTeams'))}">${ICON.compact}</button>` +
+            `<button type="button" class="am-side-icon-btn" data-action="view-teams" title="${escape(t('sideView'))}" aria-label="${escape(t('sideView'))}">${ICON.view}</button>` +
             `<button type="button" class="am-side-icon-btn am-side-teams-toggle is-open" data-action="toggle-teams" title="${escape(t('sidebarCollapse'))}" aria-label="${escape(t('sidebarCollapse'))}">${ICON.chevron}</button>` +
             `</span>` +
+            `</div>` +
+            `<div class="am-side-view am-side-teams-view" hidden>` +
+            `<div class="am-side-view-title">${escape(t('sideView'))}</div>` +
+            `<button type="button" class="am-side-view-item" data-action="compact-teams" aria-pressed="false">${escape(t('sideCompactTeams'))}</button>` +
             `</div>` +
             `<div class="am-side-agents-list"></div>`
         }
@@ -5239,9 +5373,30 @@ window.__ModuleLoader__.load({
           const count = host.querySelector('.am-side-agents-count')
           count.textContent = String(activeProjects.length)
           count.title = String(activeProjects.length)
+          const compactButton = host.querySelector('[data-action="compact-teams"]')
+          if (compactButton !== null) {
+            compactButton.classList.toggle('is-on', teamsCompact)
+            compactButton.setAttribute('aria-pressed', teamsCompact ? 'true' : 'false')
+            const label = teamsCompact ? t('sideCompactTeamsOff') : t('sideCompactTeams')
+            compactButton.title = label
+            compactButton.setAttribute('aria-label', label)
+          }
+          const teamsView = host.querySelector('.am-side-teams-view')
+          if (teamsView !== null) {
+            teamsView.hidden = !teamsViewOpen
+            const viewItem = teamsView.querySelector('[data-action="compact-teams"]')
+            if (viewItem !== null) {
+              viewItem.classList.toggle('is-active', teamsCompact)
+              viewItem.setAttribute('aria-pressed', teamsCompact ? 'true' : 'false')
+            }
+          }
           const list = host.querySelector('.am-side-agents-list')
           const rows = activeProjects.map(project => {
             const open = !collapsedProjects.has(project.id)
+            // Compact keeps the project row but never its body: no room line,
+            // no members, no session list. The head is not a toggle in this
+            // mode, so the caret cannot promise content that will not appear.
+            const showBody = open && !teamsCompact
             const room = lastRooms.get(project.roomId)
             const memberHtml = [{ id: project.lead, lead: true }, ...(project.members ?? []).map(id => ({ id, lead: false }))]
               .map(member => {
@@ -5273,17 +5428,18 @@ window.__ModuleLoader__.load({
               .join('')
             return (
               `<div class="am-project-side" data-project="${escape(project.id)}">` +
-              `<button type="button" class="am-project-side-head" data-action="toggle-project" data-project="${escape(project.id)}">` +
-              `<span class="am-project-side-caret${open ? ' is-open' : ''}">${ICON.chevron}</span>` +
+              `<button type="button" class="am-project-side-head${teamsCompact ? ' is-compact' : ''}"${teamsCompact ? '' : ' data-action="toggle-project"'} data-project="${escape(project.id)}" aria-expanded="${showBody ? 'true' : 'false'}">` +
+              `<span class="am-project-side-caret${showBody ? ' is-open' : ''}">${ICON.chevron}</span>` +
               `<span class="am-project-side-title">${escape(project.name)}</span>` +
               `<span class="am-side-agent-count">${[{ id: project.lead }, ...(project.members ?? []).map(id => ({ id }))].reduce((sum, member) => sum + (lastAgents.find(item => item.agentId === member.id)?.sessions.length ?? 0), 0)}</span>` +
               `</button>` +
-              (open ? (room === undefined ? '' : `<div class="am-project-side-room">${escape(t('teamRoom'))}${escape(t('labelSep'))}${escape(room)}</div>`) + memberHtml : '') +
+              (showBody ? (room === undefined ? '' : `<div class="am-project-side-room">${escape(t('teamRoom'))}${escape(t('labelSep'))}${escape(room)}</div>`) + memberHtml : '') +
               `</div>`
             )
           })
           const signature = JSON.stringify([
             teamsOpen,
+            teamsCompact,
             [...collapsedProjects],
             activeProjects.map(project => [project.id, project.name, project.lead, project.members ?? [], project.roomId, project.tasks?.active, project.tasks?.total]),
             [...lastVaultNames],
@@ -5557,8 +5713,17 @@ window.__ModuleLoader__.load({
                     /* panel id moved in a newer shell */
                   }
                 }
+              } else if (action === 'view-teams') {
+                teamsViewOpen = !teamsViewOpen
+                renderTeams(teamsHost)
+              } else if (action === 'compact-teams') {
+                teamsCompact = !teamsCompact
+                teamsViewOpen = false
+                savePrefs()
+                renderTeams(teamsHost)
               } else if (action === 'toggle-teams') {
                 teamsOpen = !teamsOpen
+                teamsViewOpen = false
                 savePrefs()
                 renderTeams(teamsHost)
               } else if (action === 'toggle-project') {
@@ -5573,11 +5738,39 @@ window.__ModuleLoader__.load({
                 if (sessionId !== '') openSession(sessionId)
               }
             })
-            // A stray right click inside our section must not raise the shell's
-            // menu for whatever row happens to sit behind it.
+            // Team projects get the same menu as conversations. Anything that
+            // is not a project row is swallowed so the shell's session menu
+            // cannot open for whatever happens to sit behind the sidebar.
+            const archiveSidebarProject = async project => {
+              if (!(await askConfirm(t('teamArchiveConfirm').replace('{name}', project.name)))) return
+              try {
+                await postOp('team.project.archive', { id: project.id })
+                showToast(t('teamArchived'))
+                // Drop the row now, then let sync reconcile rooms/names. This
+                // also keeps the list usable if a sync is already in flight.
+                lastProjects = lastProjects.filter(item => item.id !== project.id)
+                renderTeams(teamsHost)
+                void sync()
+              } catch {
+                showToast(t('ctxFailed'), true)
+              }
+            }
             teamsHost.addEventListener('contextmenu', event => {
               event.preventDefault()
               event.stopPropagation()
+              const projectRow = event.target instanceof Element ? event.target.closest('.am-project-side') : null
+              if (projectRow === null) {
+                closeContextMenu()
+                return
+              }
+              const projectId = projectRow.getAttribute('data-project') ?? ''
+              const project = lastProjects.find(item => item.id === projectId)
+              if (project === undefined) return
+              closeContextMenu()
+              openContextMenu(event, [
+                { head: project.name },
+                { label: t('teamSidebarArchive'), hint: t('teamSidebarArchiveHint'), run: () => void archiveSidebarProject(project) },
+              ])
             })
           }
           // Re-inserting a node resets the scroll of its subtree, so a mount fix
@@ -5787,6 +5980,7 @@ window.__ModuleLoader__.load({
           document.getElementById('am-sidebar-agents')?.remove()
           document.getElementById('am-side-teams')?.remove()
           document.getElementById('am-archive-banner')?.remove()
+          settleSidebarConfirm(false)
           closeContextMenu()
           window.clearTimeout(ctxToastTimer)
           ctxToast?.remove()

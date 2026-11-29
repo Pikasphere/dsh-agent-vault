@@ -160,7 +160,7 @@ for (const key of ['chooseAgents', 'noRoomMembers']) {
   const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
   assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
 }
-assert.ok(keys.size >= 289, `expected at least 289 locale keys after adding labelSep, found ${keys.size}`)
+assert.ok(keys.size >= 294, `expected at least 294 locale keys after adding team member keys, found ${keys.size}`)
 
 // 10. The member dialog must diff against the snapshot taken when it opened,
 // not the live room.members: a member who joins elsewhere while the dialog is
@@ -309,6 +309,85 @@ assert.match(raw, /const teamScroll = listScrollTop\(teamsHost\)/, 'mount() must
 assert.match(raw, /restoreListScroll\(teamsHost, teamScroll\)/, 'mount() must restore the team list scroll after moving hosts')
 assert.doesNotMatch(raw, /keepListScroll/, 'the old agent-only scroll snapshot must be gone')
 
+// 12. Team sidebar: right-click a project to archive it with the same context
+// menu as conversations, and keep a persisted "project names only" mode.
+for (const key of ['teamSidebarArchive', 'teamSidebarArchiveHint', 'sideCompactTeams', 'sideCompactTeamsOff']) {
+  const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
+  assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
+}
+assert.match(raw, /data-action="compact-teams"/, 'the team header needs a compact toggle')
+assert.match(raw, /data-action="view-teams"/, 'the team header needs its own view menu toggle')
+assert.match(raw, /am-side-teams-view/, 'the team view menu markup is missing')
+assert.match(raw, /if \(typeof saved\?\.teamsCompact === 'boolean'\) teamsCompact = saved\.teamsCompact/, 'teamsCompact must load from prefs')
+assert.match(raw, /teamsCompact,/, 'teamsCompact must be part of the persisted prefs object')
+assert.match(raw, /teamsCompact = !teamsCompact/, 'the compact toggle must flip teamsCompact')
+assert.match(raw, /const showBody = open && !teamsCompact/, 'compact mode must suppress the project body')
+assert.match(raw, /teamsCompact \? '' : ' data-action="toggle-project"'/, 'compact project heads must not promise an expandable body')
+assert.match(raw, /teamsCompact \? t\('sideCompactTeamsOff'\) : t\('sideCompactTeams'\)/, 'the compact button title must follow the state')
+
+assert.match(raw, /const projectRow = event\.target instanceof Element \? event\.target\.closest\('\.am-project-side'\) : null/, 'the team context menu must only target project rows')
+assert.match(raw, /t\('teamSidebarArchive'\)/, 'the team context menu needs its archive label')
+assert.match(raw, /postOp\('team\.project\.archive', \{ id: project\.id \}\)/, 'archiving a team project must call team.project.archive')
+assert.match(raw, /t\('teamArchiveConfirm'\)\.replace\('\{name\}', project\.name\)/, 'archiving must ask for confirmation with the project name')
+assert.match(raw, /showToast\(t\('teamArchived'\)\)/, 'a successful archive must toast teamArchived')
+assert.match(raw, /showToast\(t\('ctxFailed'\), true\)/, 'a failed archive must toast a failure')
+
+// 13. Member candidates only offer agents no other active team owns. The
+// pure helpers are exercised directly: archived teams release their roster,
+// and the current project's own lead/members are excluded by the caller.
+const takenSource = raw.match(/function teamMemberTaken\([^)]*\) \{[\s\S]*?\n    \}/)
+assert.ok(takenSource, 'client.js must define teamMemberTaken() for team member eligibility')
+const teamMemberTaken = new Function(`${takenSource[0]}; return teamMemberTaken`)()
+const rosterSource = raw.match(/function teamRosterCandidates\([^)]*\) \{[\s\S]*?\n    \}/)
+assert.ok(rosterSource, 'client.js must define teamRosterCandidates() for member candidate lists')
+const teamRosterCandidates = new Function(`${takenSource[0]}${rosterSource[0]}; return teamRosterCandidates`)()
+const rosterProjects = [
+  { id: 'p1', status: 'active', lead: 'a1', members: ['a2'] },
+  { id: 'p2', status: 'active', lead: 'a3', members: ['a4'] },
+  { id: 'p3', status: 'archived', lead: 'a5', members: ['a6'] },
+]
+const rosterAgents = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6'].map(id => ({ id, name: id }))
+assert.equal(teamMemberTaken(rosterProjects, 'a1', ''), true, 'another active team lead must be taken')
+assert.equal(teamMemberTaken(rosterProjects, 'a2', ''), true, 'another active team member must be taken')
+assert.equal(teamMemberTaken(rosterProjects, 'a3', 'p1'), true, 'a lead of a different active team must stay taken')
+assert.equal(teamMemberTaken(rosterProjects, 'a5', ''), false, 'an archived team must release its lead')
+assert.equal(teamMemberTaken(rosterProjects, 'a6', ''), false, 'an archived team must release its members')
+assert.equal(teamMemberTaken(rosterProjects, 'a7', ''), false, 'an unaffiliated agent is free')
+assert.equal(teamMemberTaken(rosterProjects, 'a1', 'p1'), false, 'the current project lead must not be marked taken')
+assert.equal(teamMemberTaken(rosterProjects, 'a2', 'p1'), false, 'the current project member must not be marked taken')
+assert.equal(teamMemberTaken([], 'a1', ''), false, 'no teams means nobody is taken')
+assert.deepEqual(
+  teamRosterCandidates(rosterProjects, rosterAgents, 'p1', ['a1', 'a2']).map(agent => agent.id),
+  ['a5', 'a6'],
+  'candidates must exclude another team roster and keep the archived team available',
+)
+assert.deepEqual(
+  teamRosterCandidates([], rosterAgents, '', []).map(agent => agent.id),
+  ['a1', 'a2', 'a3', 'a4', 'a5', 'a6'],
+  'without teams every agent is a candidate',
+)
+assert.deepEqual(
+  teamRosterCandidates(rosterProjects, rosterAgents, 'p2', ['a3', 'a4']).map(agent => agent.id),
+  ['a5', 'a6'],
+  'exceptProjectId must exempt exactly that project roster',
+)
+assert.deepEqual(
+  teamRosterCandidates(rosterProjects, [{ id: 'a3' }, { id: 'a5' }], 'p1', []).map(agent => agent.id),
+  ['a5'],
+  'taken agents are filtered while archived agents stay',
+)
+assert.match(raw, /teamRosterCandidates\(state\?\.projects \?\? \[\], agents, exceptProjectId, excluded\)/, 'team page must derive candidates from the pure roster helper')
+assert.match(raw, /memberCandidatesFor\('', \[draft\.lead\]\)/, 'the create-team member picker must use memberCandidatesFor')
+assert.match(raw, /memberCandidatesFor\(project\.id, \[project\.lead, \.\.\.project\.members\]\)/, 'the project add-member picker must use memberCandidatesFor')
+assert.doesNotMatch(raw, /agents\.filter\(agent => agent\.id !== draft\.lead\)/, 'the old create-team member filter must be gone')
+assert.doesNotMatch(raw, /agents\s*\.filter\(agent => agent\.id !== project\.lead && !project\.members\.includes\(agent\.id\)\)/, 'the old project add-member filter must be gone')
+assert.match(raw, /createMemberCandidates\.length === 0/, 'the create dialog needs an empty-candidates hint')
+assert.match(raw, /addMemberCandidates\.length === 0/, 'the project page needs an empty-candidates hint')
+for (const key of ['teamNoFreeAgents']) {
+  const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
+  assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
+}
+
 console.log(`client guard: ${keys.size} locale keys, no window.confirm()`)
 console.log('room scroll: open/append decision, follow threshold, poll dedupe covered')
 console.log('rooms entry + team lead: navRooms/roomLead keys, agent-rooms slot, roomLeadOf covered')
@@ -316,4 +395,6 @@ console.log('member dialog: manageMembers keys, roomMemberDiff, confirm-only wri
 console.log('member strip: joined-only list, chooseAgents/noRoomMembers covered')
 console.log('batch-4: member base snapshot, labelSep, cssSessionId, focus restore, sync guard, diag backoff covered')
 console.log('sidebar scroll: stable anchor, both list offsets captured and restored')
+console.log('team sidebar: project context archive, teamsCompact prefs and compact rows covered')
+console.log('team members: other-team/archived eligibility, roster candidates, empty hint covered')
 console.log('ALL CLIENT TESTS PASSED')
