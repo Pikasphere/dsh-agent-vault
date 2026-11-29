@@ -185,10 +185,48 @@ export function apply(ctx, config = {}) {
     recordError(store, 'team/init', error)
   }
 
+  /**
+   * Archive state for dispatch: a session that is parked by this plugin
+   * (`archive.set` weak/strong) or archived natively by DSH must never be woken.
+   * Both sources are consulted because either one is enough for the user to see
+   * "the conversation is archived". A read failure counts as archived: writing
+   * into a parked conversation is exactly what this check prevents, and the
+   * member path recovers by assigning the task again after unarchiving.
+   */
+  const isArchivedSession = sessionId => {
+    const id = String(sessionId ?? '')
+    if (id === '') return false
+    try {
+      if (archives.levelOf(id) !== '') return true
+    } catch (error) {
+      recordError(store, 'archive/dispatch', error)
+      return true
+    }
+    try {
+      const registry = ctx.get('workspaceRegistry')
+      const archived = registry === undefined || registry === null ? undefined : registry.archivedSessionIds
+      if (archived === undefined || archived === null) return false
+      const list = Array.isArray(archived)
+        ? archived
+        : typeof archived[Symbol.iterator] === 'function' ? Array.from(archived) : []
+      return list.some(item => String(item) === id)
+    } catch (error) {
+      recordError(store, 'archive/registry', error)
+      return true
+    }
+  }
+
   let dispatch
   if (team !== undefined && team !== null) {
     try {
-      dispatch = createTeamDispatch({ ctx, store, team, log: message => recordError(store, 'team/dispatch', message) })
+      dispatch = createTeamDispatch({
+        ctx,
+        store,
+        team,
+        archives,
+        isArchived: isArchivedSession,
+        log: message => recordError(store, 'team/dispatch', message),
+      })
     } catch (error) {
       recordError(store, 'team/dispatch-init', error)
     }
@@ -203,6 +241,7 @@ export function apply(ctx, config = {}) {
       store,
       dispatch,
       team,
+      isArchived: isArchivedSession,
       log: message => recordError(store, 'room/dispatch', message),
     })
   }

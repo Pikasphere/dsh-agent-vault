@@ -27,6 +27,18 @@
  * When the host has no usable inbox API, the attempt stays queued and the
  * member keeps the manual `team_task_claim` path.
  *
+ * Archived sessions are never woken, and are never replaced by a fresh one:
+ * `ensureSession` checks the bound session before resolving it (the host would
+ * still resolve an archived conversation) and before the create branch (which
+ * used to turn "the parked session cannot take the message" into "make another
+ * session and deliver there" — that is how a dispatch ended up in an archived
+ * conversation). The two archiving sources are both consulted: the plugin's own
+ * levels (`archives.levelOf`) and the host's native archive (`isArchived`, built
+ * from `workspaceRegistry.archivedSessionIds` in `index.js`). A queued attempt
+ * whose member session is archived is failed once with the reason on the report,
+ * so it neither redelivers nor sits in the queue; assigning the task again after
+ * unarchiving is the documented recovery (bindings are never deleted).
+ *
  * @module team/dispatch
  */
 
@@ -126,10 +138,16 @@ function relayText(row) {
  * @param {object} options.ctx - Cordis context (sessions, agents, persistence).
  * @param {object} options.store - The vault store (session ↔ agent bindings).
  * @param {object} options.team - The team store.
+ * @param {object} [options.archives] - The archive store; `levelOf(sessionId)`
+ *   returns `'weak'`, `'strong'` or `''` for the plugin's own archive levels.
+ * @param {function(string): boolean} [options.isArchived] - Extra probe for
+ *   archive state the plugin does not own (the host's native archive).
  * @param {function(string): void} [options.log] - Diagnostic sink.
  */
 export function createTeamDispatch(options = {}) {
   const { ctx, store, team } = options
+  const archives = options.archives
+  const hostArchived = typeof options.isArchived === 'function' ? options.isArchived : undefined
   const log = typeof options.log === 'function' ? options.log : () => {}
   const retryAt = new Map()
   const failures = new Map()
@@ -178,6 +196,39 @@ export function createTeamDispatch(options = {}) {
     return sessionId
   }
 
+  /**
+   * Whether the session is archived, by either source. A read failure counts as
+   * archived: waking a parked conversation is exactly what this check exists to
+   * prevent, and the member path recovers by assigning the task again.
+   */
+  function archivedOf(sessionId) {
+    const id = String(sessionId ?? '')
+    if (id === '') return false
+    try {
+      if (archives !== undefined && archives !== null && typeof archives.levelOf === 'function') {
+        if (String(archives.levelOf(id) ?? '') !== '') return true
+      }
+    } catch (error) {
+      log(`could not read the archive level of ${id}: ${String(error?.message ?? error)}`)
+      return true
+    }
+    if (hostArchived !== undefined) {
+      try {
+        if (hostArchived(id) === true) return true
+      } catch (error) {
+        log(`could not read the host archive state of ${id}: ${String(error?.message ?? error)}`)
+        return true
+      }
+    }
+    return false
+  }
+
+  /** The bound session of `agentId` when it is archived, otherwise ''. */
+  function archivedSessionOf(agentId) {
+    const sessionId = boundSessionOf(agentId)
+    return sessionId !== '' && archivedOf(sessionId) ? sessionId : ''
+  }
+
   async function resolveAgent(sessionId) {
     const controller = service('sessionController')
     if (!controller || typeof controller.resolveAgent !== 'function') return undefined
@@ -210,6 +261,10 @@ export function createTeamDispatch(options = {}) {
     const create = sessionOptions.create !== false
     const existing = boundSessionOf(agentId)
     if (existing !== '') {
+      // The host still resolves an archived conversation, so this check has to
+      // come first: resolving it and delivering would wake a parked session,
+      // and falling through to `create` would quietly replace it with a new one.
+      if (archivedOf(existing)) return { archived: true, sessionId: existing }
       const agent = await resolveAgent(existing)
       if (agent) {
         const resolved = String(agent.id ?? '')
@@ -319,8 +374,35 @@ export function createTeamDispatch(options = {}) {
     return typeof row.delivery?.state === 'string' ? row.delivery.state : ''
   }
 
+  /**
+   * The member's session is archived: fail the queued attempt once with the
+   * reason on its report, so the lead sees why nothing ran and the row leaves
+   * the queue (no redelivery, no retry loop). Assigning the task again after
+   * unarchiving creates a fresh attempt; bindings are never deleted, so the
+   * archive state is the only switch.
+   */
+  async function archiveBlock(row, sessionId) {
+    const reason = `member session ${sessionId} is archived; unarchive it, then assign the task again ` +
+      '(the attempt was not woken)'
+    try {
+      if (typeof team.failAttempt === 'function') {
+        await team.failAttempt({ project: row.project, task: row.task, attempt: row.attempt, reason })
+      }
+    } catch (error) {
+      log(`could not fail ${row.attempt} after its archived session: ${String(error?.message ?? error)}`)
+    }
+    return reason
+  }
+
   async function wake(row) {
     const id = `vault-team:dispatch:${row.attempt}`
+    // Check the archive before any delivery bookkeeping: an archived member must
+    // not be woken, replaced, or left "uncertain" by an earlier send.
+    const archivedIn = archivedSessionOf(row.member)
+    if (archivedIn !== '') {
+      const reason = await archiveBlock(row, archivedIn)
+      return { skipped: reason, archived: true }
+    }
     const previous = deliveryStateOf(row)
     if (previous === 'sending') {
       // The previous run died between "about to send" and "sent". We cannot
@@ -338,6 +420,12 @@ export function createTeamDispatch(options = {}) {
     // the attempt: a fresh session would never carry the brief, and the task
     // would look running with nobody working on it.
     const target = await ensureSession(row.member, { create: previous !== 'sent' })
+    if (target?.archived === true) {
+      // Archived: do not wake it, do not create a stand-in. Park the attempt in a
+      // non-retry state with the reason instead of leaving it queued forever.
+      const reason = await archiveBlock(row, target.sessionId)
+      return { skipped: reason, archived: true }
+    }
     if (!target) {
       return previous === 'sent'
         ? { skipped: `delivered earlier, but the session of ${row.member} is gone; not creating a new one` }
@@ -398,6 +486,15 @@ export function createTeamDispatch(options = {}) {
    */
   async function deliver(agentId, delivery) {
     const target = await ensureSession(agentId, { create: true })
+    if (target?.archived === true) {
+      // A room mention must not reach a parked conversation either, and must not
+      // create a replacement for it.
+      return {
+        skipped: `session ${target.sessionId} of ${agentId} is archived`,
+        archived: true,
+        sessionId: target.sessionId,
+      }
+    }
     if (!target) return { skipped: `no session for ${agentId}` }
     if (typeof target.agent.followup !== 'function') return { skipped: 'the host has no agent inbox API' }
     const id = String(delivery?.id ?? '')
@@ -416,6 +513,11 @@ export function createTeamDispatch(options = {}) {
     // B-18: never invent a lead conversation. An unbound lead keeps the report
     // queued, which is what docs/agent-teams.md promises.
     const target = await ensureSession(row.lead, { create: false })
+    if (target?.archived === true) {
+      // Keep the report queued: an archived lead session is deliberately not
+      // written to, and the queued row is what lets it arrive after unarchiving.
+      return { skipped: `lead session ${target.sessionId} is archived; staying queued`, archived: true }
+    }
     if (!target) return { skipped: `no bound session for lead ${row.lead}` }
     if (typeof target.agent.followup !== 'function') return { skipped: 'the host has no agent inbox API' }
     const id = `vault-team:relay:${row.attempt}:${row.report?.at ?? ''}`
@@ -640,5 +742,5 @@ export function createTeamDispatch(options = {}) {
     }
   }
 
-  return { start, kick, drain, pending, deliver, stop }
+  return { start, kick, drain, pending, deliver, stop, archivedSessionOf, isArchived: archivedOf }
 }

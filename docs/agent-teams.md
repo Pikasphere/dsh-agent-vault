@@ -213,6 +213,8 @@ team_task_assign(task, member, note?):
 
 **身份校验**：`ensureSession` 复用已绑定会话时，会核对宿主返回的 Agent 确实属于该会话（`agent.id === sessionId`）。DSH 的 Agent 以所属会话命名，宿主并不知道 vault 的智能体 id，所以「vault id ↔ 会话」的归属只以 `bindings.json` 为准（一个会话一行）。2.2.1 曾把 `agent.id` 与 vault 智能体 id 比较，导致真实宿主上每次投递都被判为漂移而永久排队。
 
+**已归档会话不再被唤醒**：`ensureSession` 在复用绑定会话前先判归档（插件自身 `archive.set` 的 weak/strong 与 DSH 原生归档 `workspaceRegistry.archivedSessionIds` 任一命中即算），命中则既不 `resolve` 投递、也**不新建替代会话**（旧实现恰好在这里绕过了归档），而是把该 queued attempt 一次性记为 `failed` 并在 report 里写明「成员会话已归档，取消归档后再指派」——不进永久排队、不无限重试。取消归档后 `team_task_assign` 会开新 attempt 并恢复投递（绑定不删，归档状态是唯一开关）；relay 路径同样不写已归档的 lead 会话，report 留在队列等取消归档。
+
 **降级**：若目标 profile 不提供该 API，`dispatch` 停在 `assigned`，面板标「待成员领取」；成员用 `team_task_claim` 主动领任务，claim 后写 `sessionId` 并进入 `running`。降级路径必须能独立工作，不能成为死胡同。
 
 ### 5.3 容量与优先级
@@ -276,7 +278,8 @@ lead 不需要主动查任务；report 与人的消息会自己到。lead 可用
 - **讨论室 = 团队任务入口**：项目可绑定 `roomId`（`team.state` 返回房间列表，面板建项目时可选）。房间里一条**人的**消息用 `@成员` 直接派发：
   - **解析**：只认房间成员，按智能体 id 或注册显示名匹配，最长匹配优先；非成员、未知 @ 不唤醒（留在正文里）。
   - **派发**：复用 dispatch 的会话绑定与 `agent.followup`；成员没有会话就 `sessionController.create` 并 `setBinding`，即"在该智能体名下创建对话"。消息体含房间名、最近 10 条 transcript 与本条正文，并要求成员用 `agent_room say` 回投、团队任务用 `team_task_report` 汇报。
-  - **幂等**：消息 id 固定为 `vault-room:<room>:<message>:<agent>`，重复投递只进一次；结果写回房间消息（`dispatched` / `dispatchFailed`）。
+  - **幂等**：消息 id 固定为 `vault-room:<room>:<message>:<agent>`，重复投递只进一次；结果写回房间消息（`dispatched` / `dispatchFailed` / `dispatchUncertain`）。
+  - **已归档成员不投递**：@ 到已归档会话的成员时，不再唤醒也不新建替代会话；该目标进 `dispatchFailed` 并在 `dispatchArchived` 里带上会话 id 与原因（未归档的其他目标照常并发投递，互不影响），取消归档后再次 @ 即恢复。
   - **防连环**：只有人的消息触发派发；智能体在房间里互相 @ 不会唤醒彼此。
   - **面板**：房间消息下显示"已派发 → 成员"，房间页头显示所属团队；团队页显示绑定的房间、成员与任务。DSH 左栏的“智能体对话”列表同样按团队分组：未组队的智能体平铺，属于项目的智能体收进"团队项目"下拉（每个项目可折叠，★ 负责人、其余成员，成员名下的会话点击即开，项目行显示会话数）。
 主页面（智能体视图）也会展示队伍：未组队的智能体平铺，属于项目的智能体收进"团队项目"下拉栏——每个项目可展开，★ 标负责人、其余为成员，成员名下最多列 3 条已绑定会话（点击打开），项目行可跳到绑定的讨论室；选中智能体的头部显示"团队：项目 · 角色 · 讨论室"，正文顶部有队伍卡片列出负责人与全部成员，并可直接跳到团队页。

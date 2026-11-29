@@ -647,6 +647,41 @@ assert.equal(teamProjectView.ok, true)
 assert.equal(teamProjectView.value.tasks.some(row => row.id === httpTaskId), true)
 console.log('team http ok')
 
+// ── an archived member session is never woken and never replaced ───────────
+// The wiring under test: index.js hands `archives` and the host probe to the
+// dispatcher, so a parked session fails its queued attempt with the reason
+// instead of being written to (or silently replaced by a fresh session).
+const archivedMemberSession = 'session-team-member'
+const createsBefore = createCalls.length
+const archivedAssign = await call('POST', '/op', { op: 'archive.set', args: { sessionId: archivedMemberSession, level: 'weak' } })
+assert.equal(archivedAssign.payload.ok, true)
+const parkedTask = (await call('POST', '/op', {
+  op: 'team.task.create',
+  args: { project: httpProjectId, title: '归档成员的任务', brief: '不应该被投递', assignee: teamMember },
+})).payload.value
+const parkedAssign = await call('POST', '/op', { op: 'team.task.assign', args: { project: httpProjectId, task: parkedTask.id, member: teamMember } })
+assert.equal(parkedAssign.payload.ok, true)
+let parkedRow = {}
+for (let attempt = 0; attempt < 40; attempt += 1) {
+  const view = (await call('POST', '/op', { op: 'team.project', args: { id: httpProjectId } })).payload.value
+  parkedRow = view.tasks.find(row => row.id === parkedTask.id)
+  if (parkedRow.status !== 'assigned') break
+  await new Promise(resolve => setTimeout(resolve, 25))
+}
+assert.equal(parkedRow.status, 'failed', 'the queued attempt is parked, not left in the queue')
+assert.equal(parkedRow.attempts.at(-1).state, 'failed')
+assert.match(parkedRow.attempts.at(-1).report.summary, /is archived/)
+assert.match(parkedRow.attempts.at(-1).report.summary, new RegExp(archivedMemberSession))
+assert.equal(createCalls.length, createsBefore, 'no replacement session is created for the archived one')
+
+// unarchiving makes the task assignable again (the binding was kept)
+const unarchivedMember = await call('POST', '/op', { op: 'archive.set', args: { sessionId: archivedMemberSession, level: '' } })
+assert.equal(unarchivedMember.payload.ok, true)
+const retried = await call('POST', '/op', { op: 'team.task.assign', args: { project: httpProjectId, task: parkedTask.id, member: teamMember } })
+assert.equal(retried.payload.ok, true)
+assert.equal(retried.payload.value.attempt.state, 'queued', 'the task is dispatchable again after unarchiving')
+console.log('archived dispatch ok')
+
 // ── Batch-6 hardening (A-01/A-02/A-04/B-01/B-04/B-06/B-19) ─────────────────
 const evil = (await call('POST', '/op', { op: 'vault.create', args: { name: 'Evil' } })).payload.value.id
 await call('POST', '/op', { op: 'vault.update', args: { id: evil, name: 'Ev"il<&>' } })

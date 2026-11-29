@@ -22,6 +22,14 @@
  * (the message may still land) instead of `failed`. The result is annotated on
  * the stored message as `dispatched`, `dispatchFailed` and `dispatchUncertain`.
  *
+ * An archived session is not delivered to and is not replaced by a fresh one:
+ * the mention is listed in `dispatchFailed` and `dispatchArchived` (with the
+ * session id and the reason), the other targets are unaffected, and unarchiving
+ * the session restores delivery for the next mention. The archive state comes
+ * from the team dispatcher (`archivedSessionOf`) or from an injected
+ * `isArchived(sessionId)` probe — both cover the plugin's own levels and the
+ * host's native archive.
+ *
  * @module team/room-dispatch
  */
 
@@ -47,7 +55,46 @@ function normalizeMentions(text) {
 
 export function createRoomDispatch(options = {}) {
   const { rooms, store, dispatch, team } = options
+  const isArchived = typeof options.isArchived === 'function' ? options.isArchived : undefined
   const log = typeof options.log === 'function' ? options.log : () => {}
+
+  /** The bound session of an agent, or '' when it has none yet. */
+  function boundSessionOf(agentId) {
+    let sessionId = ''
+    try {
+      for (const row of store.listBindings()) {
+        if (row.agentId === agentId) sessionId = row.sessionId
+      }
+    } catch {
+      return ''
+    }
+    return sessionId
+  }
+
+  /**
+   * The session that would receive this agent's message when it is archived,
+   * otherwise ''. The dispatcher knows the bindings and the archive state; the
+   * injected probe covers tests and any caller that builds room dispatch alone.
+   */
+  function archivedSessionOf(agentId) {
+    if (dispatch !== undefined && dispatch !== null && typeof dispatch.archivedSessionOf === 'function') {
+      try {
+        const sessionId = dispatch.archivedSessionOf(agentId)
+        return typeof sessionId === 'string' ? sessionId : ''
+      } catch (error) {
+        log(`could not check the archive state of ${agentId}: ${String(error?.message ?? error)}`)
+      }
+    }
+    if (isArchived === undefined) return ''
+    const sessionId = boundSessionOf(agentId)
+    if (sessionId === '') return ''
+    try {
+      return isArchived(sessionId) === true ? sessionId : ''
+    } catch (error) {
+      log(`could not read the archive state of ${sessionId}: ${String(error?.message ?? error)}`)
+      return sessionId
+    }
+  }
   const deliveryTimeoutMs = Number.isFinite(options.deliveryTimeoutMs) && options.deliveryTimeoutMs > 0
     ? options.deliveryTimeoutMs
     : DELIVERY_TIMEOUT_MS
@@ -183,6 +230,11 @@ export function createRoomDispatch(options = {}) {
         timeout,
         'room dispatch',
       )
+      if (result?.archived === true) {
+        // The dispatcher refused because the session is archived; report the
+        // archive rather than a generic failure.
+        return { outcome: 'archived', sessionId: String(result.sessionId ?? ''), reason: 'session archived' }
+      }
       return result?.delivered === true ? { outcome: 'delivered' } : { outcome: 'failed', reason: 'the host did not deliver it' }
     } catch (error) {
       // A timeout is *not* a failure: the delivery may still be in flight or
@@ -214,56 +266,87 @@ export function createRoomDispatch(options = {}) {
     if (targets.length === 0 && project === null) {
       if (addressed) {
         const annotated = rooms.annotate({ id: room.id, message: message.id, patch: { unresolved: true } })
-        return { message: annotated ?? message, dispatched: [], failed: [], uncertain: [], unresolved: true }
+        return { message: annotated ?? message, dispatched: [], failed: [], uncertain: [], archived: [], unresolved: true }
       }
-      return { message, dispatched: [], failed: [], uncertain: [] }
+      return { message, dispatched: [], failed: [], uncertain: [], archived: [] }
     }
     if (dispatch === undefined || dispatch === null || typeof dispatch.deliver !== 'function') {
-      return { message, dispatched: [], failed: targets.map(row => row.id), uncertain: [], unsupported: true }
+      return { message, dispatched: [], failed: targets.map(row => row.id), uncertain: [], archived: [], unsupported: true }
     }
     const transcript = rooms
       .read({ id: room.id, limit: MAX_TRANSCRIPT + 1 })
       .messages.filter(item => item.id !== message.id)
       .slice(-MAX_TRANSCRIPT)
-    const jobs = targets.map(row => ({
-      row,
-      id: `vault-room:${room.id}:${message.id}:${row.id}`,
-      text: messageText(room, transcript, row, message.text),
-    }))
+    const jobFor = (row, text) => {
+      const archivedIn = archivedSessionOf(row.id)
+      return archivedIn === ''
+        ? { row, id: `vault-room:${room.id}:${message.id}:${row.id}`, text }
+        : {
+            row,
+            id: `vault-room:${room.id}:${message.id}:${row.id}`,
+            archived: { member: row.id, sessionId: archivedIn, reason: 'session archived; not delivered' },
+          }
+    }
+    const jobs = targets.map(row => jobFor(row, messageText(room, transcript, row, message.text)))
     if (project !== null) {
       const leadRow = agentRows().find(item => item.id === project.lead) ?? { id: project.lead, name: project.lead }
-      jobs.push({
-        row: leadRow,
-        id: `vault-room:${room.id}:${message.id}:${leadRow.id}`,
-        text: leadText(room, transcript, project, message.text),
-      })
+      jobs.push(jobFor(leadRow, leadText(room, transcript, project, message.text)))
     }
 
     // B-22: concurrent, bounded. `Promise.allSettled` keeps one refusal from
     // cancelling the rest, and the results are collected in job order so the
-    // annotation stays deterministic.
+    // annotation stays deterministic. Archived targets are decided before any
+    // delivery and never occupy the budget.
     const started = Date.now()
-    const settled = await Promise.allSettled(jobs.map(job => runOne(job, started)))
+    const live = jobs.map((job, index) => ({ job, index })).filter(item => item.job.archived === undefined)
+    const settled = await Promise.allSettled(live.map(item => runOne(item.job, started)))
     const dispatched = []
     const failed = []
     const uncertain = []
-    settled.forEach((entry, index) => {
-      const outcome = entry.status === 'fulfilled'
-        ? entry.value
-        : { outcome: 'failed', reason: String(entry.reason ?? 'unknown') }
-      if (outcome.outcome === 'delivered') dispatched.push(jobs[index].row.id)
-      else if (outcome.outcome === 'uncertain') {
-        uncertain.push(jobs[index].row.id)
-        log(`room dispatch to ${jobs[index].row.id} is uncertain: ${outcome.reason}`)
-      } else {
-        failed.push(jobs[index].row.id)
-        log(`room dispatch to ${jobs[index].row.id} failed: ${outcome.reason}`)
+    const archived = []
+    const outcomes = new Map(live.map((item, position) => [item.index, position]))
+    const record = (row, outcome) => {
+      if (outcome.outcome === 'delivered') {
+        dispatched.push(row)
+        return
       }
+      if (outcome.outcome === 'archived') {
+        // A refusal we can name: the target keeps its place in `failed` so an
+        // existing reader still sees "not delivered", and `archived` carries the
+        // session id and the reason for the panel and for tools.
+        failed.push(row)
+        archived.push({
+          member: row,
+          sessionId: String(outcome.sessionId ?? ''),
+          reason: 'session archived; not delivered',
+        })
+        log(`room dispatch to ${row} skipped: session archived`)
+        return
+      }
+      if (outcome.outcome === 'uncertain') {
+        uncertain.push(row)
+        log(`room dispatch to ${row} is uncertain: ${outcome.reason}`)
+        return
+      }
+      failed.push(row)
+      log(`room dispatch to ${row} failed: ${outcome.reason}`)
+    }
+    jobs.forEach((job, index) => {
+      if (job.archived !== undefined) {
+        record(job.row.id, { outcome: 'archived', sessionId: job.archived.sessionId })
+        return
+      }
+      const position = outcomes.get(index)
+      const entry = settled[position]
+      record(job.row.id, entry.status === 'fulfilled'
+        ? entry.value
+        : { outcome: 'failed', reason: String(entry.reason ?? 'unknown') })
     })
     const patch = {
       ...(dispatched.length > 0 ? { dispatched } : {}),
       ...(failed.length > 0 ? { dispatchFailed: failed } : {}),
       ...(uncertain.length > 0 ? { dispatchUncertain: uncertain } : {}),
+      ...(archived.length > 0 ? { dispatchArchived: archived } : {}),
       ...(addressed ? { unresolved: true } : {}),
     }
     const annotated = Object.keys(patch).length > 0
@@ -274,6 +357,7 @@ export function createRoomDispatch(options = {}) {
       dispatched,
       failed,
       uncertain,
+      archived: archived.map(item => item.member),
       ...(addressed ? { unresolved: true } : {}),
     }
   }

@@ -186,12 +186,15 @@ assert.equal(capTeam.slots(capProject.id).running, 1)
 // ── Batch-2: delivery records, answers, identity, retry limits, drain, stop ──
 
 /** A team store plus a host whose sessions are bound to real agent ids. */
-function scenario(name) {
+function scenario(name, options = {}) {
   const rootDir = path.join(scratch, name)
   const bindings = new Map([['sess-alpha', 'alpha'], ['sess-beta', 'beta']])
   const deliveries = []
   const sessions = new Map()
   const behaviour = {}
+  const created = []
+  // Session ids the plugin-level archive store reports as weak/strong.
+  const archived = new Set(options.archived ?? [])
   const agentOf = sessionId => {
     if (!sessions.has(sessionId)) {
       const agentId = bindings.get(sessionId) ?? sessionId
@@ -214,7 +217,11 @@ function scenario(name) {
     get: name => (name === 'sessionController'
       ? {
           resolveAgent: async id => ({ agent: agentOf(id) }),
-          create: async () => ({ sessionId: `sess-created-${sessions.size + 1}` }),
+          create: async () => {
+            const sessionId = `sess-created-${created.length + 1}`
+            created.push(sessionId)
+            return { sessionId }
+          },
         }
       : name === 'sessionPersistence' ? { flush: async () => {} } : undefined),
   }
@@ -227,9 +234,14 @@ function scenario(name) {
     bindings,
     deliveries,
     sessions,
+    created,
+    archived,
     behaviour,
     ctx,
     rootDir,
+    // Real semantics: `levelOf` answers 'weak' for an archived session and ''
+    // for a live one, exactly like archive.js.
+    archives: { levelOf: sessionId => (archived.has(String(sessionId)) ? 'weak' : '') },
   }
 }
 
@@ -462,6 +474,93 @@ async function settle(dispatch, rounds = 10) {
   await dispatch.drain()
   assert.equal(s.deliveries.length, 0, 'a stopped dispatcher delivers nothing')
   assert.equal(s.team.pendingDispatches().length, 1)
+}
+
+// ── an archived member session is not woken, and is not replaced ────────────
+{
+  const s = scenario('archived-member', { archived: ['sess-beta'] })
+  const p = s.team.createProject({ name: '归档成员', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 'x', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const dispatch = createTeamDispatch({
+    ctx: s.ctx,
+    store: s.store,
+    team: s.team,
+    archives: s.archives,
+    log: () => {},
+    retryMs: 1,
+  })
+  await settle(dispatch)
+  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 0, 'the archived session is not woken')
+  assert.deepEqual(s.created, [], 'no replacement session is created for the archived one')
+  const row = s.team.project(p.id).tasks[0]
+  assert.equal(row.status, 'failed', 'the queued attempt is parked, not left in the queue')
+  assert.equal(row.attempts[0].state, 'failed')
+  assert.match(row.attempts[0].report.summary, /is archived/, 'the report says why')
+  assert.match(row.attempts[0].report.summary, /sess-beta/, 'and which session')
+  assert.match(row.attempts[0].report.summary, /assign the task again/)
+  assert.equal(s.team.pendingDispatches().length, 0, 'no permanent pending row')
+  assert.equal(typeof row.attempts[0].relayedAt, 'string', 'the failure report reached the lead')
+  assert.equal(s.team.pendingRelays().length, 0)
+  assert.ok(s.deliveries.some(item => item.agentId === 'alpha' && /is archived/.test(item.text)))
+  dispatch.stop()
+
+  // Unarchiving is the only switch: assigning again delivers (the binding stayed).
+  s.archived.delete('sess-beta')
+  await s.team.assignTask({ project: p.id, task: task.id, member: 'beta', by: 'alpha' })
+  const resumed = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: () => {}, retryMs: 1 })
+  await resumed.drain()
+  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 1, 'delivery resumes after unarchiving')
+  assert.equal(s.team.project(p.id).tasks[0].status, 'running')
+  resumed.stop()
+}
+
+// ── the host's native archive (registry array) is honoured too ─────────────
+{
+  const s = scenario('host-archived')
+  const p = s.team.createProject({ name: '宿主归档', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 'h', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const hostArchived = ['sess-beta']
+  const dispatch = createTeamDispatch({
+    ctx: s.ctx,
+    store: s.store,
+    team: s.team,
+    isArchived: sessionId => hostArchived.includes(String(sessionId)),
+    log: () => {},
+    retryMs: 1,
+  })
+  await dispatch.drain()
+  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 0)
+  assert.deepEqual(s.created, [])
+  assert.equal(s.team.project(p.id).tasks[0].status, 'failed')
+  dispatch.stop()
+  hostArchived.length = 0
+  await s.team.assignTask({ project: p.id, task: task.id, member: 'beta', by: 'alpha' })
+  const resumed = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, isArchived: id => hostArchived.includes(String(id)), log: () => {}, retryMs: 1 })
+  await resumed.drain()
+  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 1)
+  resumed.stop()
+}
+
+// ── an archived lead session keeps the relay queued instead of writing to it ──
+{
+  const s = scenario('archived-lead', { archived: ['sess-alpha'] })
+  const p = s.team.createProject({ name: '归档 lead', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 'r', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  await s.team.claimTask({ project: p.id, task: task.id, agent: 'beta' })
+  await s.team.reportTask({ project: p.id, task: task.id, agent: 'beta', state: 'ready', summary: '好了' })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: () => {}, retryMs: 1 })
+  await dispatch.drain()
+  assert.equal(s.deliveries.filter(item => item.agentId === 'alpha').length, 0, 'the archived lead is not written to')
+  assert.equal(s.team.pendingRelays().length, 1, 'the report stays queued')
+  assert.equal(s.team.project(p.id).tasks[0].attempts[0].relayedAt, undefined)
+  dispatch.stop()
+  // Unarchiving the lead lets the queued report through on the next pass.
+  s.archived.delete('sess-alpha')
+  const resumed = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: () => {}, retryMs: 1 })
+  await resumed.drain()
+  assert.equal(s.deliveries.filter(item => item.agentId === 'alpha').length, 1)
+  assert.equal(s.team.pendingRelays().length, 0)
+  resumed.stop()
 }
 
 fs.rmSync(scratch, { recursive: true, force: true })
