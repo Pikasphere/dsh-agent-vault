@@ -195,6 +195,37 @@ assert.equal(cssSessionId('a b'), '', 'whitespace must not reach style.textConte
 assert.equal(cssSessionId('a]b'), '', 'a bracket must not reach style.textContent')
 assert.equal(cssSessionId(null), '', 'a missing id must not turn into a selector')
 
+// 12b. The hidden-session stylesheet must cover *every* bound session. The
+// `/state` payload paginates bindings at 50 (test-store asserts it stays
+// paginated), so driving the stylesheet from it left the oldest team-agent
+// conversations in the workspace list. It is built from bound.list instead.
+const hiddenIdsSource = raw.match(/function hiddenBoundSessionIds\(agents, hideBound, mounted\) \{[\s\S]*?\n    \}/)
+assert.ok(hiddenIdsSource, 'client.js must define hiddenBoundSessionIds()')
+const hiddenRowsCssSource = raw.match(/function hiddenRowsCss\(ids\) \{[\s\S]*?\n    \}/)
+assert.ok(hiddenRowsCssSource, 'client.js must define hiddenRowsCss()')
+const hiddenHelpers = new Function(`${cssSessionIdSource[0]}${hiddenIdsSource[0]}${hiddenRowsCssSource[0]}; return { hiddenBoundSessionIds, hiddenRowsCss }`)()
+const manyAgents = Array.from({ length: 60 }, (_, index) => ({
+  id: `agent-${index}`,
+  sessions: [{ sessionId: `session-${index}` }],
+}))
+const manyIds = hiddenHelpers.hiddenBoundSessionIds(manyAgents, true, true)
+assert.equal(manyIds.length, 60, 'more than 50 bound sessions must all be hidden')
+assert.equal(manyIds.at(-1), 'session-59', 'the oldest binding (first in bound.list) must be included too')
+assert.deepEqual(hiddenHelpers.hiddenBoundSessionIds(manyAgents, false, true), [], 'the setting must still disable hiding')
+assert.deepEqual(hiddenHelpers.hiddenBoundSessionIds(manyAgents, true, false), [], 'an unmounted section must not hide anything')
+assert.deepEqual(
+  hiddenHelpers.hiddenBoundSessionIds([{ sessions: [{ sessionId: 'session-a' }, { sessionId: 'session-a' }, { sessionId: 'bad id' }] }, { sessions: [{ sessionId: 'session-b' }] }], true, true),
+  ['session-a', 'session-b'],
+  'duplicates and unsafe ids must be dropped before the selector',
+)
+assert.equal(
+  hiddenHelpers.hiddenRowsCss(['session-a', '', 'session-b']),
+  '[data-row-key="session:session-a"]{display:none!important}[data-row-key="session:session-b"]{display:none!important}',
+  'every hidden id becomes one display:none rule',
+)
+assert.match(raw, /applyHiddenRows\(lastAgents\)/, 'sync() must build the stylesheet from the complete bound.list payload')
+assert.doesNotMatch(raw, /state\?\.bindings \?\? \[\]\)\.map\(item => cssSessionId\(item\.sessionId\)\)/, 'the paginated state.bindings must not drive hiding')
+
 const escapeSource = raw.match(/function escape\(value\) \{[\s\S]*?\n    \}/)
 assert.ok(escapeSource, 'client.js must define the escape() helper')
 const escapeHtml = new Function(`${escapeSource[0]}; return escape`)()

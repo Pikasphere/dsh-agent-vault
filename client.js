@@ -1183,6 +1183,39 @@ window.__ModuleLoader__.load({
       return typeof value === 'string' && /^[A-Za-z0-9._:-]+$/.test(value) ? value : ''
     }
 
+    /** Bound sessions to hide from the host's workspace list.
+     *
+     * The `/state` payload paginates `bindings` (50 rows, deliberate: `test-store`
+     * asserts it stays paginated), so using it here left every binding beyond the
+     * newest 50 visible — the oldest conversations of team agents stayed in the
+     * workspace list. The sidebar already fetches `bound.list`, which is the
+     * complete set, so the stylesheet is built from that instead.
+     *
+     * Hiding is only safe while our own section is mounted: an unmounted section
+     * plus this stylesheet would remove the conversations from the UI entirely. */
+    function hiddenBoundSessionIds(agents, hideBound, mounted) {
+      if (hideBound === false || mounted === false) return []
+      const out = []
+      const seen = new Set()
+      for (const agent of Array.isArray(agents) ? agents : []) {
+        for (const session of Array.isArray(agent?.sessions) ? agent.sessions : []) {
+          const id = cssSessionId(session?.sessionId)
+          if (id === '' || seen.has(id)) continue
+          seen.add(id)
+          out.push(id)
+        }
+      }
+      return out
+    }
+
+    /** The stylesheet that removes hidden conversations from the host list. */
+    function hiddenRowsCss(ids) {
+      return (Array.isArray(ids) ? ids : [])
+        .filter(id => id !== '')
+        .map(id => `[data-row-key="session:${id}"]{display:none!important}`)
+        .join('')
+    }
+
     /** Identify the focused sidebar row across an innerHTML rebuild. The key is
         a JSON tuple so a session in an agent block and one in a project block
         do not collide; no selector escaping is needed to compare it. */
@@ -5865,15 +5898,13 @@ window.__ModuleLoader__.load({
             const payload = await request('/state')
             if (stopped) return
             const state = payload.state
-            // Only hide conversations we are able to list ourselves: an unmounted
-            // section plus this stylesheet would remove them from the UI entirely.
-            const mounted = document.getElementById('am-sidebar-agents') !== null
-            const ids = !mounted || state?.hideBoundSessions === false ? [] : (state?.bindings ?? []).map(item => cssSessionId(item.sessionId))
-            const css = ids
-              .filter(id => id !== '')
-              .map(id => `[data-row-key="session:${id}"]{display:none!important}`)
-              .join('')
-            if (css !== applied) {
+            const applyHiddenRows = agents => {
+              // Only hide conversations we are able to list ourselves: an
+              // unmounted section plus this stylesheet would remove them from
+              // the UI entirely.
+              const mounted = document.getElementById('am-sidebar-agents') !== null
+              const css = hiddenRowsCss(hiddenBoundSessionIds(agents, state?.hideBoundSessions, mounted))
+              if (css === applied) return
               style.textContent = css
               applied = css
             }
@@ -5905,8 +5936,10 @@ window.__ModuleLoader__.load({
               if (host !== null) renderSection(host)
               const teamsHost = document.getElementById('am-side-teams')
               if (teamsHost !== null) renderTeams(teamsHost)
+              applyHiddenRows(lastAgents)
             } else {
               lastAgents = []
+              applyHiddenRows([])
               document.getElementById('am-sidebar-agents')?.remove()
               document.getElementById('am-side-teams')?.remove()
             }
