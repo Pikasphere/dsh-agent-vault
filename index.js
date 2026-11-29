@@ -1486,7 +1486,35 @@ async function agentSessions(ctx, store, archives, agentId) {
         archive: archives.levelOf(item.sessionId),
       }
     })
-    .sort((a, b) => b.updatedAt - a.updatedAt)
+  // A reset (team.sessions.archive) archives every member session and removes
+  // the binding, so the sessions above no longer include them. The archive
+  // entry keeps the owner: merge those rows back under the same agent as
+  // non-live entries, otherwise the member's history would vanish from the
+  // panel at the exact moment it is parked.
+  const seen = new Set(sessions.map(item => item.sessionId))
+  for (const [sessionId, entry] of Object.entries(archives.all())) {
+    if (entry?.agentId !== agentId || seen.has(sessionId)) continue
+    if (!isSafeSessionId(sessionId) || !ARCHIVE_LEVELS.includes(entry.level)) continue
+    // A session re-bound to somebody else is shown under that agent only.
+    if (store.bindingOf(sessionId) !== '') continue
+    const cwd = typeof entry.cwd === 'string' ? entry.cwd : ''
+    const workspace = cwd === '' ? undefined : byPath.get(normalizePath(cwd))
+    const title =
+      (typeof entry.title === 'string' && entry.title !== '' ? entry.title : '') || sessionTitleOf(ctx, sessionId)
+    sessions.push({
+      sessionId,
+      title,
+      cwd,
+      workspaceId: workspace?.id ?? '',
+      workspaceTitle: workspace?.title ?? '',
+      updatedAt: Date.parse(entry.at) || 0,
+      running: false,
+      visible: false,
+      archive: entry.level,
+    })
+    seen.add(sessionId)
+  }
+  sessions.sort((a, b) => b.updatedAt - a.updatedAt)
   return { sessions }
 }
 
@@ -1889,6 +1917,62 @@ async function handleOp(ctx, store, rooms, journals, archives, recall, reveal, s
       return teamStore().project(args.id)
     case 'team.project.archive':
       return teamStore().archiveProject({ project: args.id, by: 'user' })
+    case 'team.sessions.archive': {
+      // Explicit user reset: park every bound conversation of the selected
+      // member(s), then drop the binding. Dispatch is untouched — it still
+      // never wakes or replaces an archived binding; the reset works because
+      // after the unbind there is no binding left, so the documented create
+      // path opens a fresh session on the next assign.
+      const projectId = String(args.project ?? '')
+      if (projectId === '') throw new MemoryError('bad-project', 'project id required')
+      const project = teamStore().project(projectId)
+      if (project.status !== 'active') {
+        throw new MemoryError('project-archived', `project ${project.id} is archived; reset its sessions after reopening it`)
+      }
+      const roster = [...new Set([project.lead, ...(project.members ?? [])])].filter(
+        id => typeof id === 'string' && id !== '',
+      )
+      const requested = typeof args.member === 'string' ? args.member.trim() : ''
+      if (requested !== '' && !roster.includes(requested)) {
+        throw new MemoryError('no-member', `agent ${requested} is not a member of project ${project.id}`)
+      }
+      const members = requested === '' ? roster : [requested]
+      const registry = ctx.get('workspaceRegistry')
+      const bindings = store.listBindings()
+      const result = { archived: 0, sessions: [], members, failed: [] }
+      for (const member of members) {
+        for (const row of bindings.filter(item => item.agentId === member)) {
+          const sessionId = String(row.sessionId ?? '')
+          if (!isSafeSessionId(sessionId)) {
+            result.failed.push({ sessionId, agentId: member, error: 'bad-session', message: 'unsafe session id' })
+            continue
+          }
+          try {
+            if (registry !== undefined && typeof registry.archiveSession === 'function') {
+              await registry.archiveSession(sessionId, { stopActivity: true })
+            }
+            archives.setLevel(sessionId, 'weak', {
+              cwd: sessionCwd(ctx, sessionId),
+              title: sessionTitleOf(ctx, sessionId),
+              agentId: member,
+            })
+            store.setBinding({ sessionId, agentId: '' })
+            result.archived += 1
+            result.sessions.push({ sessionId, agentId: member, level: 'weak' })
+          } catch (error) {
+            // One bad session must not stop the reset of the others; the
+            // caller gets the reason and can retry just that one.
+            result.failed.push({
+              sessionId,
+              agentId: member,
+              error: error instanceof MemoryError ? error.code : 'failed',
+              message: String(error?.message ?? error),
+            })
+          }
+        }
+      }
+      return result
+    }
     case 'team.room.bind': {
       const projectId = String(args.project ?? '')
       let roomId = typeof args.roomId === 'string' ? args.roomId.trim() : ''

@@ -315,12 +315,12 @@ lead 不需要主动查任务；report 与人的消息会自己到。lead 可用
 
 ### 9.2 HTTP 与面板
 
-- HTTP：`/api/agent-memory` 下新增 `team.state`（projects + agents + rooms）、`team.project`、`team.project.archive`、`team.task.create`、`team.task.assign`、`team.task.close`、`team.member.add` / `team.member.remove`、`room.say`（解析 @ 并派发）。
+- HTTP：`/api/agent-memory` 下新增 `team.state`（projects + agents + rooms）、`team.project`、`team.project.archive`、`team.sessions.archive`（重置成员会话，见 §10.1）、`team.task.create`、`team.task.assign`、`team.task.close`、`team.member.add` / `team.member.remove`、`room.say`（解析 @ 并派发）。
 - 面板新增「团队」页签：项目列表、成员、任务板（按状态分列）、报告时间线、手动 assign/close/取消；沿用 `client.js` 现有表格与抽屉组件。
 
 ### 9.3 返回形状
 
-工具返回统一 `{ ok, ... }`，错误用 `MemoryError` code（`bad-project`、`no-member`、`not-lead`、`not-assignee`、`task-closed`、`capacity`、`not-running`、`bad-delivery`、`room-bound`、`bad-session`、`not-bound`、`busy`、`not-author`），与现有 `guard()` 一致。
+工具返回统一 `{ ok, ... }`，错误用 `MemoryError` code（`bad-project`、`no-project`、`no-member`、`not-lead`、`not-assignee`、`task-closed`、`capacity`、`not-running`、`bad-delivery`、`room-bound`、`bad-session`、`not-bound`、`busy`、`not-author`、`project-archived`），与现有 `guard()` 一致。
 
 ### 9.4 安装兼容与可见性（2.2.0）
 
@@ -336,6 +336,20 @@ lead 不需要主动查任务；report 与人的消息会自己到。lead 可用
 - 队列不卡死：单个唤醒/relay 包裹 30 秒超时，超时记一次失败并退避，不会无限占住排水循环；排水循环开始前让出一个微任务，避免「空队列跑完后 kick 被当成已在运行」把后续任务静默丢弃（2026-11-26 实测修复）。
 - 会话归档：沿用 vault 的 archive 语义；「不销毁」= 智能体身份、任务历史、知识保留；会话可以归档以控制上下文。
 - 上下文成本：attempt 结束可建议归档该会话；长项目用 checkpoint（借用 `sleep.js` 的折叠思路，但不自动注入，只在面板/工具里可查）。
+
+### 10.1 重置成员会话（`team.sessions.archive`）
+
+显式的用户重置动作，args `{ project, member? }`（`member` 为空 = 项目全部 lead+members）：
+
+1. 对成员的每条绑定会话先调宿主 `workspaceRegistry.archiveSession(sessionId, { stopActivity: true })`（与 `archive.set` 的 strong 路径同语义）；
+2. `archives.setLevel(sessionId, 'weak', { cwd, title, agentId })` —— 弱归档，旧会话仍能在该成员名下打开阅读；
+3. `store.setBinding({ sessionId, agentId: '' })` 解绑。
+
+返回 `{ archived, sessions: [{ sessionId, agentId, level }], members, failed: [{ sessionId, agentId, error, message }] }`。单个会话失败不中断其余；已解绑/无绑定的成员计 0，可重复调用（幂等）；已归档项目拒绝（`project-archived`）。
+
+**与「归档不影响派发」的兜底规则的区别**：`9d274a0` 规定「已归档但仍有绑定的会话绝不被唤醒，也不新建替代会话」——这条没变，避免把用户主动停放（park）的会话偷偷替换。重置之所以能解卡，是因为它是显式的用户动作：解绑后 `ensureSession` 看到「没有绑定」，走文档化的 create 分支开新会话，旧归档会话不会被唤醒。若只 `archive.set` 而不解绑，任务仍会按兜底规则失败并提示「is archived；unarchive 后重新 assign」——两条路径不要混。
+
+重置后的弱归档会话：`agent.sessions`（面板该智能体名下）仍列出（`visible:false`、`archive:'weak'`，`agentId` 由 archive 元数据保留），但 `bound.list`/侧栏不再显示；需要继续用它就重新绑定，否则下次派单开新会话。
 
 ## 11. 安全与边界
 

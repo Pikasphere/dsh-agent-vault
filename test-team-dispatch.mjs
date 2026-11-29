@@ -514,6 +514,46 @@ async function settle(dispatch, rounds = 10) {
   resumed.stop()
 }
 
+// ── a reset (weak archive + unbind) lets the next assign create a session ───
+// This is the explicit user reset, not a change to the archived-session rule:
+// after the unbind there is no binding left, so ensureSession takes its create
+// branch. The old conversation stays archived and receives nothing.
+{
+  const s = scenario('reset-unbind')
+  const p = s.team.createProject({ name: '重置会话', lead: 'alpha', members: ['beta'], capacity: 2 })
+  // Exactly what team.sessions.archive does: park the old session and unbind.
+  s.archived.add('sess-beta')
+  s.bindings.delete('sess-beta')
+  const task = await s.team.createTask({ project: p.id, title: '重置后派单', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const dispatch = createTeamDispatch({
+    ctx: s.ctx,
+    store: s.store,
+    team: s.team,
+    archives: s.archives,
+    log: () => {},
+    retryMs: 1,
+  })
+  await settle(dispatch, 5)
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-beta').length, 0, 'the parked session is not woken')
+  assert.deepEqual(s.created, ['sess-created-1'], 'the unbound member gets a fresh session')
+  assert.equal(s.bindings.get('sess-created-1'), 'beta', 'the fresh session is bound to the member')
+  assert.equal(s.archived.has('sess-beta'), true, 'the old conversation stays archived')
+  const first = s.deliveries.filter(item => item.sessionId === 'sess-created-1')
+  assert.equal(first.length, 1, 'the task reaches the new session')
+  assert.match(first[0].text, /\[Team task\]/)
+  assert.equal(s.team.project(p.id).tasks[0].status, 'running', 'the attempt starts normally')
+
+  // Once bound, that session is reused: no second create, no delivery to the
+  // archived one.
+  const second = await s.team.createTask({ project: p.id, title: '第二次', brief: 'c', assignee: 'beta', createdBy: 'alpha' })
+  await s.team.assignTask({ project: p.id, task: second.id, member: 'beta', by: 'alpha' })
+  await settle(dispatch, 5)
+  assert.equal(s.created.length, 1, 'the live binding is reused')
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-created-1').length, 2, 'the second task reaches the same session')
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-beta').length, 0, 'the archived session still gets nothing')
+  dispatch.stop()
+}
+
 // ── the host's native archive (registry array) is honoured too ─────────────
 {
   const s = scenario('host-archived')

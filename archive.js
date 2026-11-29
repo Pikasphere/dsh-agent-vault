@@ -47,7 +47,12 @@ export function createArchives(options = {}) {
     return entry !== undefined && ARCHIVE_LEVELS.includes(entry.level) ? entry : undefined
   }
 
-  /** Set `weak`, `strong`, or '' to forget the level. `meta` can keep cwd/title. */
+  /**
+   * Set `weak`, `strong`, or '' to forget the level. `meta` can keep cwd/title
+   * and the agent the session belonged to; an existing value survives a
+   * re-level unless `meta` supplies a new one (the reset flow relies on this:
+   * the session is unbound, so `agentId` is the only owner record left).
+   */
   function setLevel(sessionId, level, meta = {}) {
     const key = assertSessionId(sessionId)
     if (level !== '' && level !== null && level !== undefined && !ARCHIVE_LEVELS.includes(level)) {
@@ -66,6 +71,8 @@ export function createArchives(options = {}) {
           ...(typeof meta.cwd === 'string' && meta.cwd !== '' ? { cwd: meta.cwd } : {}),
           ...(typeof previous.title === 'string' && previous.title !== '' ? { title: previous.title } : {}),
           ...(typeof meta.title === 'string' && meta.title !== '' ? { title: meta.title } : {}),
+          ...(typeof previous.agentId === 'string' && previous.agentId !== '' ? { agentId: previous.agentId } : {}),
+          ...(typeof meta.agentId === 'string' && meta.agentId !== '' ? { agentId: meta.agentId } : {}),
         }
       }
       save(sessions)

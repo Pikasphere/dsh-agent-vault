@@ -12,6 +12,7 @@ const here = path.dirname(fileURLToPath(import.meta.url))
 const load = name => import(`file://${path.join(here, name).replace(/\\/g, '/')}`)
 
 const { apply } = await load('index.js')
+const { createArchives } = await load('archive.js')
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-memory-host-'))
 const registered = { tools: [], sections: [], contexts: [], routes: [], effects: [], handlers: [] }
@@ -330,6 +331,7 @@ console.log('tools ok')
 
 // archive + session-creation mocks: these services are pended on at call time
 const archiveCalls = []
+const archiveFailures = new Set()
 const unarchiveCalls = []
 const createCalls = []
 const archiveService = {
@@ -354,6 +356,7 @@ ctx.get = name => {
       ],
       archiveSession: (sessionId, options) => {
         archiveCalls.push({ sessionId, options })
+        if (archiveFailures.has(sessionId)) return Promise.reject(new Error('mock archive failure'))
         return Promise.resolve({ archived: true })
       },
       unarchiveSession: sessionId => {
@@ -681,6 +684,119 @@ const retried = await call('POST', '/op', { op: 'team.task.assign', args: { proj
 assert.equal(retried.payload.ok, true)
 assert.equal(retried.payload.value.attempt.state, 'queued', 'the task is dispatchable again after unarchiving')
 console.log('archived dispatch ok')
+
+// ── team.sessions.archive: reset a member's conversations ──────────────────
+// The reset is weak-archive + unbind. Dispatch is not involved here: the next
+// assign sees no binding and takes the documented create path (tested in
+// test-team-dispatch.mjs). This block covers the op shape, the unbound history
+// still being listed under the agent, and failure isolation.
+const resetLead = (await call('POST', '/op', { op: 'vault.create', args: { name: '重置负责人' } })).payload.value.id
+const resetMember = (await call('POST', '/op', { op: 'vault.create', args: { name: '重置成员' } })).payload.value.id
+await call('POST', '/op', { op: 'binding.set', args: { sessionId: 'session-reset-lead', agentId: resetLead } })
+await call('POST', '/op', { op: 'binding.set', args: { sessionId: 'session-reset-member', agentId: resetMember } })
+const resetProject = (await call('POST', '/op', {
+  op: 'team.create',
+  args: { name: '重置会话', lead: resetLead, members: [resetMember] },
+})).payload.value
+assert.equal(resetProject.status, 'active')
+assert.ok(resetProject.id, 'reset project created')
+
+const resetAll = await call('POST', '/op', { op: 'team.sessions.archive', args: { project: resetProject.id } })
+assert.equal(resetAll.payload.ok, true)
+assert.equal(resetAll.payload.value.archived, 2)
+assert.deepEqual(resetAll.payload.value.members.slice().sort(), [resetLead, resetMember].sort())
+assert.deepEqual(resetAll.payload.value.failed, [])
+assert.deepEqual(
+  resetAll.payload.value.sessions.map(row => row.sessionId).sort(),
+  ['session-reset-lead', 'session-reset-member'],
+)
+assert.ok(
+  archiveCalls.some(call => call.sessionId === 'session-reset-member' && call.options?.stopActivity === true),
+  'the host archive is used with stopActivity',
+)
+const bindingsAfterReset = (await call('POST', '/op', { op: 'binding.list', args: {} })).payload.value
+assert.ok(!bindingsAfterReset.some(row => row.sessionId === 'session-reset-member'), 'the binding is removed')
+const sidebarAfterReset = (await call('POST', '/op', { op: 'bound.list', args: {} })).payload.value.agents
+  .flatMap(agent => agent.sessions)
+assert.ok(!sidebarAfterReset.some(row => row.sessionId === 'session-reset-member'), 'bound.list/sidebar drops it')
+
+// The unbound, weak-archived conversation still belongs to the member's panel.
+const resetMemberView = (await call('POST', '/op', { op: 'agent.sessions', args: { id: resetMember } })).payload.value.sessions
+const parkedSession = resetMemberView.find(row => row.sessionId === 'session-reset-member')
+assert.ok(parkedSession, 'agentSessions still lists the weak-archived session')
+assert.equal(parkedSession.archive, 'weak')
+assert.equal(parkedSession.visible, false)
+assert.equal(parkedSession.running, false)
+const resetLeadView = (await call('POST', '/op', { op: 'agent.sessions', args: { id: resetLead } })).payload.value.sessions
+assert.ok(resetLeadView.some(row => row.sessionId === 'session-reset-lead' && row.archive === 'weak'))
+
+// Idempotent: a second reset finds no bindings and reports zero.
+const resetAgain = await call('POST', '/op', { op: 'team.sessions.archive', args: { project: resetProject.id } })
+assert.equal(resetAgain.payload.value.archived, 0)
+assert.deepEqual(resetAgain.payload.value.sessions, [])
+
+// Member-scoped reset only touches that member.
+await call('POST', '/op', { op: 'binding.set', args: { sessionId: 'session-reset-lead', agentId: resetLead } })
+const resetOne = await call('POST', '/op', {
+  op: 'team.sessions.archive',
+  args: { project: resetProject.id, member: resetLead },
+})
+assert.equal(resetOne.payload.value.archived, 1)
+assert.deepEqual(resetOne.payload.value.members, [resetLead])
+assert.equal(resetOne.payload.value.sessions[0].agentId, resetLead)
+const resetNoBinding = await call('POST', '/op', {
+  op: 'team.sessions.archive',
+  args: { project: resetProject.id, member: resetMember },
+})
+assert.equal(resetNoBinding.payload.value.archived, 0, 'a member with no binding counts zero, not an error')
+
+// One failing session does not stop the others, and the failure is reported.
+await call('POST', '/op', { op: 'binding.set', args: { sessionId: 'session-reset-lead', agentId: resetLead } })
+await call('POST', '/op', { op: 'binding.set', args: { sessionId: 'session-reset-member', agentId: resetMember } })
+archiveFailures.add('session-reset-member')
+const partialReset = await call('POST', '/op', { op: 'team.sessions.archive', args: { project: resetProject.id } })
+assert.equal(partialReset.payload.value.archived, 1)
+assert.equal(partialReset.payload.value.failed.length, 1)
+assert.equal(partialReset.payload.value.failed[0].sessionId, 'session-reset-member')
+assert.match(partialReset.payload.value.failed[0].message, /mock archive failure/)
+const bindingsAfterPartial = (await call('POST', '/op', { op: 'binding.list', args: {} })).payload.value
+assert.ok(bindingsAfterPartial.some(row => row.sessionId === 'session-reset-member'), 'the failed one keeps its binding')
+archiveFailures.clear()
+const retriedReset = await call('POST', '/op', { op: 'team.sessions.archive', args: { project: resetProject.id } })
+assert.equal(retriedReset.payload.value.archived, 1, 'the failed session can be reset on retry')
+
+// A member outside the project is refused; an archived project is refused too.
+const notMemberReset = await call('POST', '/op', {
+  op: 'team.sessions.archive',
+  args: { project: resetProject.id, member: teamOutsider },
+})
+assert.equal(notMemberReset.status, 400)
+assert.equal(notMemberReset.payload.error.code, 'no-member')
+assert.equal(
+  (await call('POST', '/op', { op: 'team.sessions.archive', args: { project: 'p-nope0000' } })).payload.error.code,
+  'no-project',
+)
+await call('POST', '/op', { op: 'team.project.archive', args: { id: resetProject.id } })
+const archivedProjectReset = await call('POST', '/op', {
+  op: 'team.sessions.archive',
+  args: { project: resetProject.id },
+})
+assert.equal(archivedProjectReset.status, 400)
+assert.equal(archivedProjectReset.payload.error.code, 'project-archived')
+console.log('team session reset ok')
+
+// archive.js keeps `agentId` across a re-level and merges cwd/title as before.
+const metaArchives = createArchives({ rootDir: path.join(scratch, 'archive-meta') })
+metaArchives.setLevel('session-meta-1', 'weak', { agentId: 'agent-meta', cwd: '/work', title: 't1' })
+metaArchives.setLevel('session-meta-1', 'strong', { title: 't2' })
+const metaEntry = metaArchives.entryOf('session-meta-1')
+assert.equal(metaEntry.level, 'strong')
+assert.equal(metaEntry.agentId, 'agent-meta', 'agentId survives a re-level')
+assert.equal(metaEntry.cwd, '/work')
+assert.equal(metaEntry.title, 't2')
+metaArchives.setLevel('session-meta-1', 'weak', { agentId: 'agent-meta-2' })
+assert.equal(metaArchives.entryOf('session-meta-1').agentId, 'agent-meta-2', 'a supplied agentId wins')
+console.log('archive meta ok')
 
 // ── Batch-6 hardening (A-01/A-02/A-04/B-01/B-04/B-06/B-19) ─────────────────
 const evil = (await call('POST', '/op', { op: 'vault.create', args: { name: 'Evil' } })).payload.value.id
