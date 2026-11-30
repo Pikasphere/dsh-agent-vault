@@ -191,8 +191,13 @@ window.__ModuleLoader__.load({
         teamArchiveConfirm: '归档项目 “{name}”？归档后它的成员可以加入其他团队。',
         teamArchived: '已归档',
         teamNoFreeAgents: '没有可加入的智能体（都已在其他团队）',
-        teamSidebarArchive: '归档团队项目',
-        teamSidebarArchiveHint: '归档后冻结项目，成员可加入其他团队',
+        teamSessionsArchiveProject: '归档本项目成员会话',
+        teamSessionsArchiveProjectHint: '归档项目全部成员的会话',
+        teamSessionsArchiveMember: '归档该成员会话',
+        teamSessionsArchiveMemberHint: '只归档这个成员在本项目的会话',
+        teamSessionsArchiveConfirm: '归档项目 “{name}” 的成员会话（共 {n} 个成员）？',
+        teamSessionsArchived: '已归档 {n} 个会话',
+        teamSessionsArchiveFailed: '归档会话失败',
         roomTeam: '团队',
         roomDispatched: '已派发',
         roomDispatchFailed: '未送达',
@@ -522,8 +527,13 @@ window.__ModuleLoader__.load({
         teamArchiveConfirm: 'Archive project "{name}"? Its members become free to join another team.',
         teamArchived: 'archived',
         teamNoFreeAgents: 'No agents left to add — all are in other teams',
-        teamSidebarArchive: 'Archive team project',
-        teamSidebarArchiveHint: 'Freezes the project and lets its members join another team',
+        teamSessionsArchiveProject: 'Archive all member sessions',
+        teamSessionsArchiveProjectHint: 'Archive every member’s sessions in this project',
+        teamSessionsArchiveMember: 'Archive this member’s sessions',
+        teamSessionsArchiveMemberHint: 'Only this member’s sessions in this project',
+        teamSessionsArchiveConfirm: 'Archive member sessions in "{name}" ({n} members)?',
+        teamSessionsArchived: 'Archived {n} sessions',
+        teamSessionsArchiveFailed: 'Could not archive sessions',
         roomTeam: 'Team',
         roomDispatched: 'dispatched',
         roomDispatchFailed: 'not delivered',
@@ -823,7 +833,6 @@ window.__ModuleLoader__.load({
 .am-project-side{display:flex;flex-direction:column}
 .am-project-side-head{display:flex;align-items:center;gap:6px;width:100%;height:32px;padding:0 10px;border:0;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-primary);font-family:inherit;font-size:13px;line-height:20px;cursor:pointer;text-align:left}
 .am-project-side-head:hover{background:var(--dsw-alias-interactive-bg-hover)}
-.am-project-side-head.is-compact{cursor:default}
 .am-project-side-caret{width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary);transition:transform .15s var(--ds-ease-in-out)}
 .am-project-side-caret.is-open{transform:rotate(90deg)}
 .am-project-side-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1151,6 +1160,23 @@ window.__ModuleLoader__.load({
         if (excluded.has(id)) return false
         return !teamMemberTaken(projects, id, exceptProjectId)
       })
+    }
+
+    /** What the team compact button does. Three states: compact on -> expand
+        everything; compact off but a project is collapsed (single-expanded
+        state) -> expand everything; otherwise -> compact on. */
+    function teamsCompactAction(compact, hasCollapsed) {
+      if (compact) return 'expand-all'
+      if (hasCollapsed) return 'expand-all'
+      return 'compact'
+    }
+
+    /** Project ids to collapse after clicking `clickedId` while compact is on:
+        every other active project, so exactly the clicked one stays open. */
+    function teamsCompactFocus(projects, clickedId) {
+      return (Array.isArray(projects) ? projects : [])
+        .filter(project => project?.status === 'active' && project.id !== clickedId)
+        .map(project => project.id)
     }
 
     /** Membership draft compared with the room's stored member list. `join`
@@ -5385,7 +5411,7 @@ window.__ModuleLoader__.load({
             `</div>` +
             `<div class="am-side-view am-side-teams-view" hidden>` +
             `<div class="am-side-view-title">${escape(t('sideView'))}</div>` +
-            `<button type="button" class="am-side-view-item" data-action="compact-teams" aria-pressed="false">${escape(t('sideCompactTeams'))}</button>` +
+            `<button type="button" class="am-side-view-item" data-action="compact-teams-view" aria-pressed="false">${escape(t('sideCompactTeams'))}</button>` +
             `</div>` +
             `<div class="am-side-agents-list"></div>`
         }
@@ -5406,18 +5432,23 @@ window.__ModuleLoader__.load({
           const count = host.querySelector('.am-side-agents-count')
           count.textContent = String(activeProjects.length)
           count.title = String(activeProjects.length)
+          const hasCollapsedProject = activeProjects.some(project => collapsedProjects.has(project.id))
           const compactButton = host.querySelector('[data-action="compact-teams"]')
           if (compactButton !== null) {
             compactButton.classList.toggle('is-on', teamsCompact)
             compactButton.setAttribute('aria-pressed', teamsCompact ? 'true' : 'false')
-            const label = teamsCompact ? t('sideCompactTeamsOff') : t('sideCompactTeams')
+            const label = teamsCompact
+              ? t('sideCompactTeamsOff')
+              : hasCollapsedProject
+                ? t('sideExpandAll')
+                : t('sideCompactTeams')
             compactButton.title = label
             compactButton.setAttribute('aria-label', label)
           }
           const teamsView = host.querySelector('.am-side-teams-view')
           if (teamsView !== null) {
             teamsView.hidden = !teamsViewOpen
-            const viewItem = teamsView.querySelector('[data-action="compact-teams"]')
+            const viewItem = teamsView.querySelector('[data-action="compact-teams-view"]')
             if (viewItem !== null) {
               viewItem.classList.toggle('is-active', teamsCompact)
               viewItem.setAttribute('aria-pressed', teamsCompact ? 'true' : 'false')
@@ -5427,8 +5458,8 @@ window.__ModuleLoader__.load({
           const rows = activeProjects.map(project => {
             const open = !collapsedProjects.has(project.id)
             // Compact keeps the project row but never its body: no room line,
-            // no members, no session list. The head is not a toggle in this
-            // mode, so the caret cannot promise content that will not appear.
+            // no members, no session list. The head stays a toggle: clicking it
+            // leaves compact mode and opens exactly this project.
             const showBody = open && !teamsCompact
             const room = lastRooms.get(project.roomId)
             const memberHtml = [{ id: project.lead, lead: true }, ...(project.members ?? []).map(id => ({ id, lead: false }))]
@@ -5445,9 +5476,15 @@ window.__ModuleLoader__.load({
                   `<div class="am-side-sessions">` +
                   sessions
                     .map(session => {
-                      const state = session.running ? `<span class="am-side-session-dot" title="${escape(t('sideRunning'))}"></span>` : ''
+                      // A reset parks the old conversation as weak-archived and
+                      // unbound, so it still shows here under its member; mark it
+                      // read-only exactly like the agent section does.
+                      const weak = session.archive === 'weak'
+                      const state =
+                        (session.running ? `<span class="am-side-session-dot" title="${escape(t('sideRunning'))}"></span>` : '') +
+                        (weak ? `<span class="am-side-session-tag">${escape(t('sideArchived'))}</span>` : '')
                       return (
-                        `<button type="button" class="am-side-session" data-action="open" data-session="${escape(session.sessionId)}" title="${escape(session.title || '')}">` +
+                        `<button type="button" class="am-side-session${weak ? ' is-weak' : ''}" data-action="open" data-session="${escape(session.sessionId)}" title="${escape(weak ? t('archiveWeakHint') : session.title || '')}">` +
                         `<span class="am-side-session-title">${escape(session.title || t('untitled'))}</span>` +
                         `<span class="am-side-session-meta">${escape(session.workspaceTitle || t('sessionsNoWorkspace'))}</span>` +
                         (state === '' ? '' : `<span class="am-side-session-state">${state}</span>`) +
@@ -5461,7 +5498,7 @@ window.__ModuleLoader__.load({
               .join('')
             return (
               `<div class="am-project-side" data-project="${escape(project.id)}">` +
-              `<button type="button" class="am-project-side-head${teamsCompact ? ' is-compact' : ''}"${teamsCompact ? '' : ' data-action="toggle-project"'} data-project="${escape(project.id)}" aria-expanded="${showBody ? 'true' : 'false'}">` +
+              `<button type="button" class="am-project-side-head" data-action="toggle-project" data-project="${escape(project.id)}" aria-expanded="${showBody ? 'true' : 'false'}">` +
               `<span class="am-project-side-caret${showBody ? ' is-open' : ''}">${ICON.chevron}</span>` +
               `<span class="am-project-side-title">${escape(project.name)}</span>` +
               `<span class="am-side-agent-count">${[{ id: project.lead }, ...(project.members ?? []).map(id => ({ id }))].reduce((sum, member) => sum + (lastAgents.find(item => item.agentId === member.id)?.sessions.length ?? 0), 0)}</span>` +
@@ -5750,7 +5787,19 @@ window.__ModuleLoader__.load({
                 teamsViewOpen = !teamsViewOpen
                 renderTeams(teamsHost)
               } else if (action === 'compact-teams') {
+                const hasCollapsed = lastProjects.some(project => project.status === 'active' && collapsedProjects.has(project.id))
+                if (teamsCompactAction(teamsCompact, hasCollapsed) === 'expand-all') {
+                  teamsCompact = false
+                  collapsedProjects.clear()
+                } else {
+                  teamsCompact = true
+                }
+                teamsViewOpen = false
+                savePrefs()
+                renderTeams(teamsHost)
+              } else if (action === 'compact-teams-view') {
                 teamsCompact = !teamsCompact
+                if (!teamsCompact) collapsedProjects.clear()
                 teamsViewOpen = false
                 savePrefs()
                 renderTeams(teamsHost)
@@ -5762,6 +5811,16 @@ window.__ModuleLoader__.load({
               } else if (action === 'toggle-project') {
                 const projectId = target.getAttribute('data-project') ?? ''
                 if (projectId === '') return
+                if (teamsCompact) {
+                  // Leaving compact on a project click: exactly the clicked
+                  // project stays open, every other active project collapses.
+                  teamsCompact = false
+                  collapsedProjects.clear()
+                  for (const id of teamsCompactFocus(lastProjects, projectId)) collapsedProjects.add(id)
+                  savePrefs()
+                  renderTeams(teamsHost)
+                  return
+                }
                 if (collapsedProjects.has(projectId)) collapsedProjects.delete(projectId)
                 else collapsedProjects.add(projectId)
                 renderTeams(teamsHost)
@@ -5771,38 +5830,71 @@ window.__ModuleLoader__.load({
                 if (sessionId !== '') openSession(sessionId)
               }
             })
-            // Team projects get the same menu as conversations. Anything that
-            // is not a project row is swallowed so the shell's session menu
-            // cannot open for whatever happens to sit behind the sidebar.
-            const archiveSidebarProject = async project => {
-              if (!(await askConfirm(t('teamArchiveConfirm').replace('{name}', project.name)))) return
+            // Project/member rows get session-archive menus. A normal
+            // conversation row keeps the shared session menu, and anything else
+            // inside the section is swallowed so the host menu cannot appear.
+            const archiveTeamSessions = async (projectId, memberId = '') => {
               try {
-                await postOp('team.project.archive', { id: project.id })
-                showToast(t('teamArchived'))
-                // Drop the row now, then let sync reconcile rooms/names. This
-                // also keeps the list usable if a sync is already in flight.
-                lastProjects = lastProjects.filter(item => item.id !== project.id)
-                renderTeams(teamsHost)
+                const payload = await postOp('team.sessions.archive', memberId === '' ? { project: projectId } : { project: projectId, member: memberId })
+                const count = Number(payload?.value?.archived ?? 0)
+                showToast(t('teamSessionsArchived').replace('{n}', String(count)))
                 void sync()
-              } catch {
-                showToast(t('ctxFailed'), true)
+              } catch (error) {
+                showToast(`${t('teamSessionsArchiveFailed')}${t('labelSep')}${String(error?.message ?? error)}`, true)
               }
+            }
+            const archiveProjectSessions = async project => {
+              const memberCount = (project.lead ? 1 : 0) + (project.members ?? []).length
+              const ok = await askConfirm(
+                t('teamSessionsArchiveConfirm').replace('{name}', project.name).replace('{n}', String(memberCount)),
+              )
+              if (!ok) return
+              await archiveTeamSessions(project.id)
             }
             teamsHost.addEventListener('contextmenu', event => {
               event.preventDefault()
               event.stopPropagation()
-              const projectRow = event.target instanceof Element ? event.target.closest('.am-project-side') : null
-              if (projectRow === null) {
-                closeContextMenu()
+              const target = event.target
+              const sessionRow = target instanceof Element ? target.closest('.am-side-session') : null
+              const memberRow = target instanceof Element ? target.closest('.am-project-side-member') : null
+              const projectRow = target instanceof Element ? target.closest('.am-project-side') : null
+              closeContextMenu()
+              if (sessionRow !== null) {
+                const sessionId = sessionRow.getAttribute('data-session') ?? ''
+                if (sessionId === '') return
+                const agentId = sessionRow.closest('[data-agent]')?.getAttribute('data-agent') ?? ''
+                ctxSelected.clear()
+                ctxSelected.add(sessionId)
+                ctxAgentId = ''
+                ctxAnchor = { agentId, sessionId }
+                openSessionMenu(event)
                 return
               }
+              if (projectRow === null) return
               const projectId = projectRow.getAttribute('data-project') ?? ''
               const project = lastProjects.find(item => item.id === projectId)
               if (project === undefined) return
-              closeContextMenu()
+              if (memberRow !== null) {
+                const memberId = memberRow.getAttribute('data-agent') ?? ''
+                if (memberId === '') return
+                const memberName = lastVaultNames.get(memberId) ?? lastAgents.find(item => item.agentId === memberId)?.name ?? memberId
+                openContextMenu(event, [
+                  { head: memberName },
+                  {
+                    label: t('teamSessionsArchiveMember'),
+                    hint: t('teamSessionsArchiveMemberHint'),
+                    run: () => void archiveTeamSessions(project.id, memberId),
+                  },
+                ])
+                return
+              }
               openContextMenu(event, [
                 { head: project.name },
-                { label: t('teamSidebarArchive'), hint: t('teamSidebarArchiveHint'), run: () => void archiveSidebarProject(project) },
+                {
+                  label: t('teamSessionsArchiveProject'),
+                  hint: t('teamSessionsArchiveProjectHint'),
+                  run: () => void archiveProjectSessions(project),
+                },
               ])
             })
           }

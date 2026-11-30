@@ -160,7 +160,7 @@ for (const key of ['chooseAgents', 'noRoomMembers']) {
   const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
   assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
 }
-assert.ok(keys.size >= 294, `expected at least 294 locale keys after adding team member keys, found ${keys.size}`)
+assert.ok(keys.size >= 299, `expected at least 299 locale keys after the team session-archive keys, found ${keys.size}`)
 
 // 10. The member dialog must diff against the snapshot taken when it opened,
 // not the live room.members: a member who joins elsewhere while the dialog is
@@ -173,7 +173,7 @@ assert.doesNotMatch(raw, /roomMemberDiff\(room\.members, memberDraft\)/, 'Confir
 // 11. B-36: label punctuation belongs to the locale dictionary. The seven
 // `${t('label')}：` sites made English render "Teams：…"; `labelSep` fixes it.
 const labelSepUses = raw.match(/t\('labelSep'\)/g) ?? []
-assert.equal(labelSepUses.length, 8, `expected 8 labelSep interpolations across the 7 punctuation sites, found ${labelSepUses.length}`)
+assert.equal(labelSepUses.length, 9, `expected 9 labelSep interpolations across the 8 punctuation sites, found ${labelSepUses.length}`)
 for (const key of ['labelSep']) {
   const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
   assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
@@ -340,28 +340,79 @@ assert.match(raw, /const teamScroll = listScrollTop\(teamsHost\)/, 'mount() must
 assert.match(raw, /restoreListScroll\(teamsHost, teamScroll\)/, 'mount() must restore the team list scroll after moving hosts')
 assert.doesNotMatch(raw, /keepListScroll/, 'the old agent-only scroll snapshot must be gone')
 
-// 12. Team sidebar: right-click a project to archive it with the same context
-// menu as conversations, and keep a persisted "project names only" mode.
-for (const key of ['teamSidebarArchive', 'teamSidebarArchiveHint', 'sideCompactTeams', 'sideCompactTeamsOff']) {
+// 12. Team sidebar: project/member rows archive their member sessions, while
+// the compact toggle has a three-state contract. Both decisions are pure.
+for (const key of [
+  'teamSessionsArchiveProject',
+  'teamSessionsArchiveProjectHint',
+  'teamSessionsArchiveMember',
+  'teamSessionsArchiveMemberHint',
+  'teamSessionsArchiveConfirm',
+  'teamSessionsArchived',
+  'teamSessionsArchiveFailed',
+  'sideCompactTeams',
+  'sideCompactTeamsOff',
+]) {
   const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
   assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
 }
+assert.doesNotMatch(raw, /teamSidebarArchive/, 'the old one-click project archive keys must be gone')
+assert.doesNotMatch(raw, /archiveSidebarProject/, 'the old project archive helper must be gone')
+assert.doesNotMatch(raw, /postOp\('team\.project\.archive'/, 'the sidebar must not call team.project.archive')
+assert.match(raw, /call\('team\.project\.archive', \{ id: project\.id \}\)/, 'the project page archive button must remain')
+
+const compactActionSource = raw.match(/function teamsCompactAction\([^)]*\) \{[\s\S]*?\n    \}/)
+assert.ok(compactActionSource, 'client.js must define teamsCompactAction() for the three-state button')
+const teamsCompactAction = new Function(`${compactActionSource[0]}; return teamsCompactAction`)()
+assert.equal(teamsCompactAction(true, false), 'expand-all', 'compact on must turn off and expand all')
+assert.equal(teamsCompactAction(true, true), 'expand-all', 'compact on must expand all even with collapsed projects')
+assert.equal(teamsCompactAction(false, true), 'expand-all', 'off with a collapsed project must expand all and stay off')
+assert.equal(teamsCompactAction(false, false), 'compact', 'off with everything expanded must turn compact on')
+const compactFocusSource = raw.match(/function teamsCompactFocus\([^)]*\) \{[\s\S]*?\n    \}/)
+assert.ok(compactFocusSource, 'client.js must define teamsCompactFocus() for project click')
+const teamsCompactFocus = new Function(`${compactFocusSource[0]}; return teamsCompactFocus`)()
+assert.deepEqual(
+  teamsCompactFocus(
+    [
+      { id: 'p1', status: 'active' },
+      { id: 'p2', status: 'active' },
+      { id: 'p3', status: 'archived' },
+    ],
+    'p2',
+  ),
+  ['p1'],
+  'clicking a project in compact must collapse every other active project',
+)
+assert.match(raw, /teamsCompactAction\(teamsCompact, hasCollapsed\)/, 'the compact button must use the three-state helper')
+assert.match(raw, /teamsCompactFocus\(lastProjects, projectId\)/, 'a compact project click must use the focus helper')
 assert.match(raw, /data-action="compact-teams"/, 'the team header needs a compact toggle')
+assert.match(raw, /data-action="compact-teams-view"/, 'the team view menu needs a compact item')
 assert.match(raw, /data-action="view-teams"/, 'the team header needs its own view menu toggle')
 assert.match(raw, /am-side-teams-view/, 'the team view menu markup is missing')
 assert.match(raw, /if \(typeof saved\?\.teamsCompact === 'boolean'\) teamsCompact = saved\.teamsCompact/, 'teamsCompact must load from prefs')
 assert.match(raw, /teamsCompact,/, 'teamsCompact must be part of the persisted prefs object')
-assert.match(raw, /teamsCompact = !teamsCompact/, 'the compact toggle must flip teamsCompact')
 assert.match(raw, /const showBody = open && !teamsCompact/, 'compact mode must suppress the project body')
-assert.match(raw, /teamsCompact \? '' : ' data-action="toggle-project"'/, 'compact project heads must not promise an expandable body')
-assert.match(raw, /teamsCompact \? t\('sideCompactTeamsOff'\) : t\('sideCompactTeams'\)/, 'the compact button title must follow the state')
+assert.match(raw, /class="am-project-side-head" data-action="toggle-project"/, 'the project head must stay tappable in compact mode')
+assert.doesNotMatch(raw, /is-compact/, 'the old compact cursor/default class must be gone')
+assert.match(raw, /t\('sideCompactTeamsOff'\)/, 'compact on must offer the show-content title')
+assert.match(raw, /t\('sideExpandAll'\)/, 'off with a collapsed project must offer the expand-all title')
+assert.match(raw, /hasCollapsedProject/, 'the compact button title/state must consider collapsed projects')
 
-assert.match(raw, /const projectRow = event\.target instanceof Element \? event\.target\.closest\('\.am-project-side'\) : null/, 'the team context menu must only target project rows')
-assert.match(raw, /t\('teamSidebarArchive'\)/, 'the team context menu needs its archive label')
-assert.match(raw, /postOp\('team\.project\.archive', \{ id: project\.id \}\)/, 'archiving a team project must call team.project.archive')
-assert.match(raw, /t\('teamArchiveConfirm'\)\.replace\('\{name\}', project\.name\)/, 'archiving must ask for confirmation with the project name')
-assert.match(raw, /showToast\(t\('teamArchived'\)\)/, 'a successful archive must toast teamArchived')
-assert.match(raw, /showToast\(t\('ctxFailed'\), true\)/, 'a failed archive must toast a failure')
+assert.match(raw, /closest\('\.am-side-session'\)/, 'session rows must be detected before project/member rows')
+assert.match(raw, /closest\('\.am-project-side-member'\)/, 'member rows need their own context menu')
+assert.match(raw, /closest\('\.am-project-side'\)/, 'project rows need their own context menu')
+assert.match(raw, /t\('teamSessionsArchiveProject'\)/, 'the project menu needs the all-member session archive label')
+assert.match(raw, /t\('teamSessionsArchiveMember'\)/, 'the member menu needs its session archive label')
+assert.match(raw, /postOp\('team\.sessions\.archive'/, 'archiving member sessions must call team.sessions.archive')
+assert.match(raw, /memberId === '' \? \{ project: projectId \} : \{ project: projectId, member: memberId \}/, 'project archive must omit member, member archive must pass it')
+assert.match(raw, /t\('teamSessionsArchiveConfirm'\)\.replace\('\{name\}', project\.name\)\.replace\('\{n\}', String\(memberCount\)\)/, 'the project archive confirmation must name the project and member count')
+assert.match(raw, /showToast\(t\('teamSessionsArchived'\)\.replace\('\{n\}', String\(count\)\)\)/, 'success must toast the archived session count')
+assert.match(raw, /t\('teamSessionsArchiveFailed'\)/, 'failure must toast an archive error')
+assert.match(raw, /openSessionMenu\(event\)/, 'ordinary session rows must keep the shared session menu')
+// A reset parks the old conversation as weak-archived: the team member row must
+// show it as read-only and openable, not as a normal live session.
+const weakArchiveChecks = raw.match(/session\.archive === 'weak'/g) ?? []
+assert.ok(weakArchiveChecks.length >= 2, 'both the agent section and team member rows must mark weak archives')
 
 // 13. Member candidates only offer agents no other active team owns. The
 // pure helpers are exercised directly: archived teams release their roster,
@@ -426,6 +477,6 @@ console.log('member dialog: manageMembers keys, roomMemberDiff, confirm-only wri
 console.log('member strip: joined-only list, chooseAgents/noRoomMembers covered')
 console.log('batch-4: member base snapshot, labelSep, cssSessionId, focus restore, sync guard, diag backoff covered')
 console.log('sidebar scroll: stable anchor, both list offsets captured and restored')
-console.log('team sidebar: project context archive, teamsCompact prefs and compact rows covered')
+console.log('team sidebar: session archive menus, compact tri-state, project focus covered')
 console.log('team members: other-team/archived eligibility, roster candidates, empty hint covered')
 console.log('ALL CLIENT TESTS PASSED')
