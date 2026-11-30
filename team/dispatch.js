@@ -27,17 +27,23 @@
  * When the host has no usable inbox API, the attempt stays queued and the
  * member keeps the manual `team_task_claim` path.
  *
- * Archived sessions are never woken, and are never replaced by a fresh one:
- * `ensureSession` checks the bound session before resolving it (the host would
- * still resolve an archived conversation) and before the create branch (which
- * used to turn "the parked session cannot take the message" into "make another
- * session and deliver there" — that is how a dispatch ended up in an archived
- * conversation). The two archiving sources are both consulted: the plugin's own
- * levels (`archives.levelOf`) and the host's native archive (`isArchived`, built
- * from `workspaceRegistry.archivedSessionIds` in `index.js`). A queued attempt
- * whose member session is archived is failed once with the reason on the report,
- * so it neither redelivers nor sits in the queue; assigning the task again after
- * unarchiving is the documented recovery (bindings are never deleted).
+ * An archived conversation is never written to, and is no longer a dead end
+ * (rule changed 2026-11-30): when the member's bound session is archived — by
+ * the plugin's own level (`archives.levelOf`) or by the host's native archive
+ * (`isArchived`, built from `workspaceRegistry.archivedSessionIds` in
+ * `index.js`) — `ensureSession` neither resolves it nor delivers into it.
+ * Instead it parks the old conversation (stamping its archive entry with the
+ * owning agent so the panel still lists it), unbinds it, creates one fresh
+ * session for the member and delivers the same brief there; the attempt then
+ * runs normally. Nothing is failed: a project whose members' sessions were
+ * archived out from under it keeps working, and the lead is no longer asked to
+ * resurrect a parked conversation by hand.
+ *
+ * `createOnArchived` follows `create` unless a caller says otherwise, so a wake
+ * whose message already went out (`previous === 'sent'`) never invents a
+ * session for a brief nobody will read, while the relay path passes
+ * `create: false, createOnArchived: true` — an archived lead is revived, but a
+ * lead who was never bound still keeps its report queued (B-18).
  *
  * @module team/dispatch
  */
@@ -51,6 +57,8 @@ const MAX_DELIVERY_FAILURES = 3
 /** A single wake or relay must not hold the queue forever: a hanging host
  *  service keeps `running` set, and every later kick only flips `again`. */
 const STEP_TIMEOUT_MS = 30_000
+/** The levels `archive.js` understands; anything else is not a plugin archive. */
+const ARCHIVE_LEVELS = new Set(['weak', 'strong'])
 
 /** Reject `promise` after `ms`, so one stuck step cannot stall the drain loop. */
 export function withTimeout(promise, ms, what) {
@@ -151,6 +159,11 @@ export function createTeamDispatch(options = {}) {
   const log = typeof options.log === 'function' ? options.log : () => {}
   const retryAt = new Map()
   const failures = new Map()
+  // One in-flight session lookup per agent. A wake and a room mention (or two
+  // room mentions) can reach `ensureSession` for the same member at once; when
+  // the bound session is archived both would retire it and create a session, so
+  // the second waits for the first instead of duplicating the member.
+  const ensuring = new Map()
   // Tests drive several retries in a row; the default keeps a bad host off the
   // hot path for a full minute.
   const retryBaseMs = Number.isFinite(options.retryMs) && options.retryMs > 0 ? options.retryMs : RETRY_MS
@@ -184,22 +197,39 @@ export function createTeamDispatch(options = {}) {
     retryAt.set(key, Date.now() + retryDelay(count))
   }
 
+  /**
+   * The session that should receive this agent's next delivery. An agent can
+   * end up with more than one binding (the panel can create a conversation
+   * under an agent that already has one, and reviving an archived binding adds
+   * another), so a live binding always wins: otherwise the archived one could
+   * be chosen and the reviver would open a third conversation while the live
+   * one sat unusable. Among live bindings the last row wins, matching the old
+   * "latest binding" behaviour.
+   */
   function boundSessionOf(agentId) {
-    let sessionId = ''
+    let fallback = ''
+    let live = ''
     try {
       for (const row of store.listBindings()) {
-        if (row.agentId === agentId) sessionId = row.sessionId
+        if (row.agentId !== agentId) continue
+        const sessionId = String(row.sessionId ?? '')
+        if (sessionId === '') continue
+        fallback = sessionId
+        if (!archivedOf(sessionId)) live = sessionId
       }
     } catch {
       return ''
     }
-    return sessionId
+    return live !== '' ? live : fallback
   }
 
   /**
-   * Whether the session is archived, by either source. A read failure counts as
-   * archived: waking a parked conversation is exactly what this check exists to
-   * prevent, and the member path recovers by assigning the task again.
+   * Whether the session is archived, by either source.
+   *
+   * Fail-closed: a read failure counts as archived ("cannot prove it is live").
+   * The caller then revives to a fresh session instead of writing into a
+   * conversation that may be parked, and the log line says which read failed so
+   * an operator can tell a corrupt archive index from a real archive.
    */
   function archivedOf(sessionId) {
     const id = String(sessionId ?? '')
@@ -209,21 +239,27 @@ export function createTeamDispatch(options = {}) {
         if (String(archives.levelOf(id) ?? '') !== '') return true
       }
     } catch (error) {
-      log(`could not read the archive level of ${id}: ${String(error?.message ?? error)}`)
+      log(`could not read the plugin archive level of ${id} (${String(error?.message ?? error)}); ` +
+        'treating it as archived and reviving to a new session')
       return true
     }
     if (hostArchived !== undefined) {
       try {
         if (hostArchived(id) === true) return true
       } catch (error) {
-        log(`could not read the host archive state of ${id}: ${String(error?.message ?? error)}`)
+        log(`could not read the host archive state of ${id} (${String(error?.message ?? error)}); ` +
+          'treating it as archived and reviving to a new session')
         return true
       }
     }
     return false
   }
 
-  /** The bound session of `agentId` when it is archived, otherwise ''. */
+  /**
+   * The bound session of `agentId` when it is archived, otherwise ''. Exported
+   * for diagnostics and the panel; dispatch itself no longer pre-checks it —
+   * `ensureSession` revives an archived binding instead of skipping the agent.
+   */
   function archivedSessionOf(agentId) {
     const sessionId = boundSessionOf(agentId)
     return sessionId !== '' && archivedOf(sessionId) ? sessionId : ''
@@ -241,8 +277,116 @@ export function createTeamDispatch(options = {}) {
   }
 
   /**
-   * The member's bound session, or (when `create` is not false) a fresh session
-   * bound to it.
+   * Park an archived conversation and make it findable again: stamp its archive
+   * entry with the owning agent (the panel lists a parked session under that
+   * agent; without the stamp the conversation has no owner left once the
+   * binding is gone), then drop the binding so the next pass cannot pick it.
+   *
+   * Returns false when the binding could not be removed: creating a session then
+   * would leave two bindings for one member and the archived one could win a
+   * later lookup, so the caller keeps the task queued instead.
+   */
+  function retireArchivedBinding(sessionId, agentId) {
+    try {
+      if (archives !== undefined && archives !== null && typeof archives.setLevel === 'function') {
+        const level = String(archives.levelOf(sessionId) ?? '')
+        // Keep the level the user chose; a host-only archive has no plugin entry
+        // yet, so record the visible-but-not-in-the-sidebar `weak`.
+        archives.setLevel(sessionId, ARCHIVE_LEVELS.has(level) ? level : 'weak', { agentId })
+      }
+    } catch (error) {
+      // Losing the owner record hides the old conversation from the panel, which
+      // is the lesser harm: leaving the project stuck is what this rule avoids.
+      log(`could not record ${agentId} on the archive entry of ${sessionId}: ${String(error?.message ?? error)}`)
+    }
+    try {
+      store.setBinding({ sessionId, agentId: '' })
+      return true
+    } catch (error) {
+      log(`could not unbind the archived session ${sessionId} (${String(error?.message ?? error)}); keeping the task queued`)
+      return false
+    }
+  }
+
+  /** Whether this host can open a session at all. */
+  function canCreate() {
+    const controller = service('sessionController')
+    return controller !== undefined && controller !== null && typeof controller.create === 'function'
+  }
+
+  /** Create one session for `agentId`, verify it is that session's agent, bind it. */
+  async function createBoundSession(agentId) {
+    if (!canCreate()) return undefined
+    const controller = service('sessionController')
+    try {
+      const created = await controller.create({})
+      const sessionId = String(created?.sessionId ?? '')
+      if (sessionId === '') return undefined
+      const agent = await resolveAgent(sessionId)
+      const resolved = String(agent?.id ?? '')
+      if (!agent) {
+        log(`new session ${sessionId} for ${agentId} does not resolve to an agent; leaving it unbound`)
+        return undefined
+      }
+      if (resolved !== '' && resolved !== sessionId) {
+        log(`new session ${sessionId} resolves to "${resolved}", not to its own agent; leaving it unbound for the task`)
+        return undefined
+      }
+      store.setBinding({ sessionId, agentId })
+      return { agent, sessionId }
+    } catch (error) {
+      log(`could not create a session for ${agentId}: ${String(error?.message ?? error)}`)
+      return undefined
+    }
+  }
+
+  /**
+   * The member's bound session, or (when the caller may create) a session bound
+   * to it — reviving an archived binding instead of writing into it.
+   */
+  async function resolveTarget(agentId, { create, createOnArchived }) {
+    const existing = boundSessionOf(agentId)
+    if (existing !== '') {
+      if (archivedOf(existing)) {
+        // The one rule that never changes: nothing is delivered into an archived
+        // conversation, and the archived binding is not silently reused.
+        if (!createOnArchived) return { archived: true, sessionId: existing }
+        // Do not retire the binding before we know the replacement can exist:
+        // a host without a session controller keeps the member where it was and
+        // the task queued for the manual claim path.
+        if (!canCreate()) {
+          log(`session ${existing} of ${agentId} is archived and this host cannot open a session; ` +
+            'keeping the binding and the task queued')
+          return undefined
+        }
+        if (!retireArchivedBinding(existing, agentId)) return undefined
+        log(`session ${existing} of ${agentId} is archived; retiring it and creating a replacement`)
+      } else {
+        const agent = await resolveAgent(existing)
+        if (agent) {
+          const resolved = String(agent.id ?? '')
+          if (resolved === '' || resolved === existing) return { agent, sessionId: existing }
+          log(`session ${existing} is bound to ${agentId} but resolves to agent "${resolved}"; keeping the task queued`)
+          return undefined
+        }
+        // The bound session could not be resolved (deleted, or the host lost it).
+        // Creating a replacement is the documented member path; for the lead we
+        // leave the binding alone and keep the report pending.
+        if (!create) {
+          log(`no usable session for ${agentId} (${existing}); staying queued`)
+          return undefined
+        }
+        log(`session ${existing} bound to ${agentId} no longer resolves; creating a replacement`)
+      }
+    } else if (!create) {
+      log(`no bound session for ${agentId}; staying queued`)
+      return undefined
+    }
+    return createBoundSession(agentId)
+  }
+
+  /**
+   * The member's bound session, or a fresh session bound to it.
    *
    * B-18: the Agent we resolve has to be the one that belongs to the Session we
    * bound, because waking the wrong conversation delivers one member's brief to
@@ -253,55 +397,27 @@ export function createTeamDispatch(options = {}) {
    * bindings.json holds one row per Session, so the host cannot be asked to
    * confirm it. A host that answers with a different Session's Agent is refused.
    *
-   * The relay path passes `create: false`: a lead without a bound session stays
-   * queued (docs/agent-teams.md 6.3) instead of being handed a brand-new
-   * conversation that knows nothing about the project.
+   * `createOnArchived` (default: whichever `create` says) is what makes an
+   * archived binding recoverable. The relay path passes `create: false,
+   * createOnArchived: true`: an archived lead gets a replacement conversation,
+   * while a lead that was never bound stays queued (docs/agent-teams.md 6.3).
    */
   async function ensureSession(agentId, sessionOptions = {}) {
     const create = sessionOptions.create !== false
-    const existing = boundSessionOf(agentId)
-    if (existing !== '') {
-      // The host still resolves an archived conversation, so this check has to
-      // come first: resolving it and delivering would wake a parked session,
-      // and falling through to `create` would quietly replace it with a new one.
-      if (archivedOf(existing)) return { archived: true, sessionId: existing }
-      const agent = await resolveAgent(existing)
-      if (agent) {
-        const resolved = String(agent.id ?? '')
-        if (resolved === '' || resolved === existing) return { agent, sessionId: existing }
-        log(`session ${existing} is bound to ${agentId} but resolves to agent "${resolved}"; keeping the task queued`)
-        return undefined
-      }
-      // The bound session could not be resolved (archived, deleted, or the host
-      // lost it). Creating a replacement is the documented member path; for the
-      // lead we leave the binding alone and keep the report pending.
-      if (!create) {
-        log(`no usable session for ${agentId} (${existing}); staying queued`)
-        return undefined
-      }
-      log(`session ${existing} bound to ${agentId} no longer resolves; creating a replacement`)
-    } else if (!create) {
-      log(`no bound session for ${agentId}; staying queued`)
-      return undefined
-    }
-    const controller = service('sessionController')
-    if (!controller || typeof controller.create !== 'function') return undefined
+    const createOnArchived = sessionOptions.createOnArchived === undefined
+      ? create
+      : sessionOptions.createOnArchived === true
+    // A read-only lookup must not join a creating call: the caller refused to
+    // create, and the joined result would be a session it must not use.
+    if (!create && !createOnArchived) return resolveTarget(agentId, { create: false, createOnArchived: false })
+    const inflight = ensuring.get(agentId)
+    if (inflight !== undefined) return inflight
+    const run = resolveTarget(agentId, { create, createOnArchived })
+    ensuring.set(agentId, run)
     try {
-      const created = await controller.create({})
-      const sessionId = String(created?.sessionId ?? '')
-      if (sessionId === '') return undefined
-      const agent = await resolveAgent(sessionId)
-      const resolved = String(agent?.id ?? '')
-      if (agent && resolved !== '' && resolved !== sessionId) {
-        log(`new session ${sessionId} resolves to "${resolved}", not to its own agent; leaving it unbound for the task`)
-        return undefined
-      }
-      if (!agent) return undefined
-      store.setBinding({ sessionId, agentId })
-      return { agent, sessionId }
-    } catch (error) {
-      log(`could not create a session for ${agentId}: ${String(error?.message ?? error)}`)
-      return undefined
+      return await run
+    } finally {
+      if (ensuring.get(agentId) === run) ensuring.delete(agentId)
     }
   }
 
@@ -374,35 +490,8 @@ export function createTeamDispatch(options = {}) {
     return typeof row.delivery?.state === 'string' ? row.delivery.state : ''
   }
 
-  /**
-   * The member's session is archived: fail the queued attempt once with the
-   * reason on its report, so the lead sees why nothing ran and the row leaves
-   * the queue (no redelivery, no retry loop). Assigning the task again after
-   * unarchiving creates a fresh attempt; bindings are never deleted, so the
-   * archive state is the only switch.
-   */
-  async function archiveBlock(row, sessionId) {
-    const reason = `member session ${sessionId} is archived; unarchive it, then assign the task again ` +
-      '(the attempt was not woken)'
-    try {
-      if (typeof team.failAttempt === 'function') {
-        await team.failAttempt({ project: row.project, task: row.task, attempt: row.attempt, reason })
-      }
-    } catch (error) {
-      log(`could not fail ${row.attempt} after its archived session: ${String(error?.message ?? error)}`)
-    }
-    return reason
-  }
-
   async function wake(row) {
     const id = `vault-team:dispatch:${row.attempt}`
-    // Check the archive before any delivery bookkeeping: an archived member must
-    // not be woken, replaced, or left "uncertain" by an earlier send.
-    const archivedIn = archivedSessionOf(row.member)
-    if (archivedIn !== '') {
-      const reason = await archiveBlock(row, archivedIn)
-      return { skipped: reason, archived: true }
-    }
     const previous = deliveryStateOf(row)
     if (previous === 'sending') {
       // The previous run died between "about to send" and "sent". We cannot
@@ -416,20 +505,22 @@ export function createTeamDispatch(options = {}) {
       return { skipped: 'delivery is uncertain; not resending until a person reassigns the task' }
     }
 
-    // When the message is already out, do not create a session just to advance
-    // the attempt: a fresh session would never carry the brief, and the task
-    // would look running with nobody working on it.
+    // An archived binding is revived here (new session, same brief). When the
+    // message is already out, do not create a session just to advance the
+    // attempt: a fresh session would never carry the brief, and the task would
+    // look running with nobody working on it — skip it, never fail it.
     const target = await ensureSession(row.member, { create: previous !== 'sent' })
     if (target?.archived === true) {
-      // Archived: do not wake it, do not create a stand-in. Park the attempt in a
-      // non-retry state with the reason instead of leaving it queued forever.
-      const reason = await archiveBlock(row, target.sessionId)
-      return { skipped: reason, archived: true }
+      return {
+        skipped: `member session ${target.sessionId} of ${row.member} is archived; the message already went out, ` +
+          'so no replacement session is created',
+        archived: true,
+      }
     }
     if (!target) {
       return previous === 'sent'
         ? { skipped: `delivered earlier, but the session of ${row.member} is gone; not creating a new one` }
-        : { skipped: `no session for ${row.member}` }
+        : { skipped: `no usable session for ${row.member} (archived or missing); staying queued` }
     }
     if (typeof target.agent.followup !== 'function') return { skipped: 'the host has no agent inbox API' }
 
@@ -485,10 +576,13 @@ export function createTeamDispatch(options = {}) {
    * delivery a no-op. Used by the discussion-room mention dispatch.
    */
   async function deliver(agentId, delivery) {
+    // `create: true` also means "revive an archived binding", so a member whose
+    // conversation was parked still receives the room message, in a fresh one.
     const target = await ensureSession(agentId, { create: true })
     if (target?.archived === true) {
-      // A room mention must not reach a parked conversation either, and must not
-      // create a replacement for it.
+      // Unreachable while `create: true` revives, and kept as the one guarantee
+      // that survives a caller passing a stricter session policy later: a parked
+      // conversation is never written to.
       return {
         skipped: `session ${target.sessionId} of ${agentId} is archived`,
         archived: true,
@@ -510,15 +604,18 @@ export function createTeamDispatch(options = {}) {
   }
 
   async function relay(row) {
-    // B-18: never invent a lead conversation. An unbound lead keeps the report
-    // queued, which is what docs/agent-teams.md promises.
-    const target = await ensureSession(row.lead, { create: false })
-    if (target?.archived === true) {
-      // Keep the report queued: an archived lead session is deliberately not
-      // written to, and the queued row is what lets it arrive after unarchiving.
-      return { skipped: `lead session ${target.sessionId} is archived; staying queued`, archived: true }
+    // B-18 stays: a lead that was never bound keeps its report queued — we do
+    // not invent a conversation out of nothing. But a lead whose bound session
+    // was archived is revived (2026-11-30), so the report reaches a live
+    // conversation instead of waiting for somebody to unarchive the old one.
+    const target = await ensureSession(row.lead, { create: false, createOnArchived: true })
+    if (!target) {
+      return {
+        skipped: boundSessionOf(row.lead) === ''
+          ? `no bound session for lead ${row.lead}`
+          : `the lead session of ${row.lead} could not be replaced; staying queued`,
+      }
     }
-    if (!target) return { skipped: `no bound session for lead ${row.lead}` }
     if (typeof target.agent.followup !== 'function') return { skipped: 'the host has no agent inbox API' }
     const id = `vault-team:relay:${row.attempt}:${row.report?.at ?? ''}`
     // Same window as a wake: a relay recorded as `sending` may or may not have

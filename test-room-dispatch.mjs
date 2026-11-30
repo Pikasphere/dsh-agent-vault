@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const { createRooms } = await import(`file://${path.join(here, 'rooms.js').replace(/\\/g, '/')}`)
 const { createRoomDispatch } = await import(`file://${path.join(here, 'team', 'room-dispatch.js').replace(/\\/g, '/')}`)
+const { createTeam } = await import(`file://${path.join(here, 'team', 'store.js').replace(/\\/g, '/')}`)
+const { createTeamDispatch } = await import(`file://${path.join(here, 'team', 'dispatch.js').replace(/\\/g, '/')}`)
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-memory-room-dispatch-'))
 const rooms = createRooms({ rootDir: path.join(scratch, 'mem') })
@@ -202,102 +204,163 @@ await leadDispatch.say({
 })
 assert.deepEqual(delivered, [])
 
-// ── an archived member is skipped, the live ones are still delivered ───────
+// ── an archived member is revived by the dispatcher, not skipped here ──────
+// Room dispatch hands each mention to the team dispatcher, and the dispatcher
+// retires an archived binding and delivers into a fresh session (2026-11-30).
+// The room therefore never decides "archived" itself: no `dispatchFailed`, no
+// `dispatchArchived`, and the parked conversation is never written to.
 {
   const archivedRoom = rooms.create({ name: '归档派发' })
   for (const member of ['alpha', 'beta']) rooms.join({ id: archivedRoom.id, member })
+  const bindings = new Map([['sess-alpha', 'alpha'], ['sess-beta', 'beta']])
+  const deliveries = []
+  const created = []
+  const sessions = new Map()
+  const agentOf = sessionId => {
+    if (!sessions.has(sessionId)) {
+      const agent = {
+        id: sessionId,
+        inbox: { nextTurn: [], nextStep: [] },
+        followup(message) {
+          deliveries.push({ sessionId, id: message.id, text: message.content[0].text })
+          agent.inbox.nextTurn.push(message)
+        },
+      }
+      sessions.set(sessionId, agent)
+    }
+    return sessions.get(sessionId)
+  }
+  const ctx = {
+    get: name => (name === 'sessionController'
+      ? {
+          resolveAgent: async id => ({ agent: agentOf(id) }),
+          create: async () => {
+            const sessionId = `sess-created-${created.length + 1}`
+            created.push(sessionId)
+            return { sessionId }
+          },
+        }
+      : name === 'sessionPersistence' ? { flush: async () => {} } : undefined),
+  }
+  const team = createTeam({ rootDir: path.join(scratch, 'room-team'), agents: () => agents })
   const boundStore = {
     state: () => ({ vaults: agents }),
-    listBindings: () => [
-      { sessionId: 'sess-alpha', agentId: 'alpha' },
-      { sessionId: 'sess-beta', agentId: 'beta' },
-    ],
-  }
-  const reached = []
-  const plainDispatch = {
-    deliver: async agentId => {
-      reached.push(agentId)
-      return { delivered: true, sessionId: `sess-${agentId}` }
+    listBindings: () => [...bindings].map(([sessionId, agentId]) => ({ sessionId, agentId })),
+    setBinding: ({ sessionId, agentId }) => {
+      if (agentId === '') bindings.delete(sessionId)
+      else bindings.set(sessionId, agentId)
     },
   }
-  // The host's native archive is a list of session ids (`archivedSessionIds`).
-  const hostArchived = ['sess-beta']
+  const archived = new Set(['sess-beta'])
+  const archives = { levelOf: id => (archived.has(String(id)) ? 'weak' : ''), setLevel: () => {} }
+  const dispatcher = createTeamDispatch({ ctx, store: boundStore, team, archives, log: () => {}, retryMs: 1 })
   const guarded = createRoomDispatch({
     rooms,
     store: boundStore,
-    dispatch: plainDispatch,
-    isArchived: id => hostArchived.includes(String(id)),
+    dispatch: dispatcher,
+    // Still accepted, never consulted: the room does not second-guess the
+    // dispatcher about archive state.
+    isArchived: id => archived.has(String(id)),
   })
   const said = await guarded.say({
     id: archivedRoom.id,
     text: '@alpha @beta 一起看',
     from: { kind: 'user', id: 'user', name: '我' },
   })
-  assert.deepEqual(said.dispatched, ['alpha'], 'the live member is delivered to')
-  assert.deepEqual(said.failed, ['beta'], 'the archived member is marked failed')
-  assert.deepEqual(said.archived, ['beta'])
-  assert.deepEqual(reached, ['alpha'], 'the archived session is never written to')
-  const stored = rooms.read({ id: archivedRoom.id }).messages.find(item => item.id === said.message.id)
-  assert.deepEqual(stored.dispatchFailed, ['beta'])
-  assert.equal(stored.dispatchArchived[0].sessionId, 'sess-beta', 'the annotation names the archived session')
-  assert.match(stored.dispatchArchived[0].reason, /archived/, 'and says why nothing was delivered')
+  assert.deepEqual(said.dispatched, ['alpha', 'beta'], 'both members receive the mention')
+  assert.deepEqual(said.failed, [])
+  assert.deepEqual(said.archived, [], 'an archived target is no longer reported as skipped')
+  assert.equal(deliveries.filter(item => item.sessionId === 'sess-beta').length, 0, 'the parked session is never written to')
+  assert.deepEqual(created, ['sess-created-1'], 'exactly one replacement session')
+  assert.equal(bindings.get('sess-created-1'), 'beta', 'the replacement is bound to the member')
+  assert.equal(bindings.has('sess-beta'), false, 'the parked session is unbound')
+  assert.equal(deliveries.filter(item => item.sessionId === 'sess-created-1').length, 1, 'the mention reaches the fresh session')
+  assert.match(deliveries.find(item => item.sessionId === 'sess-created-1').text, /\[Room "归档派发"/)
 
-  // Unarchiving restores delivery for the next mention.
-  hostArchived.length = 0
+  const stored = rooms.read({ id: archivedRoom.id }).messages.find(item => item.id === said.message.id)
+  assert.deepEqual(stored.dispatched, ['alpha', 'beta'])
+  assert.equal(stored.dispatchArchived, undefined, 'nothing is annotated as archived')
+  assert.equal(stored.dispatchFailed, undefined)
+
+  // A second mention reuses the revived session: no second session, and the
+  // parked conversation still receives nothing.
   const again = await guarded.say({
     id: archivedRoom.id,
     text: '@beta 再看一下',
     from: { kind: 'user', id: 'user', name: '我' },
   })
   assert.deepEqual(again.dispatched, ['beta'])
-  assert.deepEqual(reached, ['alpha', 'beta'])
+  assert.equal(created.length, 1, 'the revived binding is reused')
+  assert.equal(deliveries.filter(item => item.sessionId === 'sess-created-1').length, 2)
+  assert.equal(deliveries.filter(item => item.sessionId === 'sess-beta').length, 0)
 
-  // A dispatcher that refuses on its own (its own archive check) is reported
-  // the same way, so callers that build room dispatch alone stay correct.
-  const refusing = createRoomDispatch({
-    rooms,
+  // A host that cannot open a session keeps the failure honest: the target is
+  // `failed` with a reason, and the archived conversation is still not written.
+  const noCreate = createTeamDispatch({
+    ctx: { get: name => (name === 'sessionPersistence' ? { flush: async () => {} } : undefined) },
     store: boundStore,
-    dispatch: {
-      deliver: async agentId => (agentId === 'beta'
-        ? { archived: true, sessionId: 'sess-beta' }
-        : { delivered: true }),
-    },
+    team,
+    archives: { levelOf: id => (archived.has(String(id)) ? 'weak' : ''), setLevel: () => {} },
+    log: () => {},
+    retryMs: 1,
   })
-  const refused = await refusing.say({
+  const blocked = createRoomDispatch({ rooms, store: boundStore, dispatch: noCreate })
+  const refused = await blocked.say({
     id: archivedRoom.id,
-    text: '@alpha @beta 看这里',
+    text: '@beta 再试一次',
     from: { kind: 'user', id: 'user', name: '我' },
   })
-  assert.deepEqual(refused.dispatched, ['alpha'])
-  assert.deepEqual(refused.failed, ['beta'])
-  assert.deepEqual(refused.archived, ['beta'])
+  assert.deepEqual(refused.dispatched, [])
+  assert.deepEqual(refused.failed, ['beta'], 'a mention that cannot be revived is an honest failure')
+  assert.deepEqual(refused.archived, [])
+  assert.equal(deliveries.filter(item => item.sessionId === 'sess-beta').length, 0, 'still no write into the archived session')
 
-  // The no-mention lead handoff is skipped the same way when the lead's own
-  // session is archived, and it is not delivered anywhere else.
+  // The no-mention lead handoff goes through the same path: an archived lead is
+  // revived rather than skipped.
   const leadRoom = rooms.create({ name: '归档 lead 房' })
   for (const member of ['alpha', 'beta']) rooms.join({ id: leadRoom.id, member })
-  const leadArchived = ['sess-alpha']
+  const leadArchived = new Set(['sess-alpha'])
+  const leadBindings = new Map([['sess-alpha', 'alpha'], ['sess-beta', 'beta']])
+  const leadStore = {
+    ...boundStore,
+    listBindings: () => [...leadBindings].map(([sessionId, agentId]) => ({ sessionId, agentId })),
+    setBinding: ({ sessionId, agentId }) => {
+      if (agentId === '') leadBindings.delete(sessionId)
+      else leadBindings.set(sessionId, agentId)
+    },
+  }
+  const leadDispatcher = createTeamDispatch({
+    ctx,
+    store: leadStore,
+    team,
+    archives: { levelOf: id => (leadArchived.has(String(id)) ? 'strong' : ''), setLevel: () => {} },
+    log: () => {},
+    retryMs: 1,
+  })
   const leadGuarded = createRoomDispatch({
     rooms,
-    store: boundStore,
-    dispatch: plainDispatch,
-    isArchived: id => leadArchived.includes(String(id)),
+    store: leadStore,
+    dispatch: leadDispatcher,
     team: {
       listProjects: () => [
         { id: 'p-9', name: 'Lead 队', lead: 'alpha', members: ['beta'], roomId: leadRoom.id, status: 'active' },
       ],
     },
   })
-  const reachedBefore = reached.length
+  const createdBefore = created.length
+  // `@alpha` above already delivered to sess-alpha for the live member case.
+  const alphaBefore = deliveries.filter(item => item.sessionId === 'sess-alpha').length
   const handoff = await leadGuarded.say({
     id: leadRoom.id,
     text: '帮忙拆一下任务',
     from: { kind: 'user', id: 'user', name: '我' },
   })
-  assert.deepEqual(handoff.dispatched, [])
-  assert.deepEqual(handoff.failed, ['alpha'])
-  assert.deepEqual(handoff.archived, ['alpha'])
-  assert.equal(reached.length, reachedBefore, 'the archived lead session is never written to')
+  assert.deepEqual(handoff.dispatched, ['alpha'], 'the lead is reached through a fresh conversation')
+  assert.deepEqual(handoff.failed, [])
+  assert.equal(created.length, createdBefore + 1, 'one replacement for the archived lead')
+  assert.equal(deliveries.filter(item => item.sessionId === 'sess-alpha').length, alphaBefore,
+    'the archived lead session is never written to')
+  assert.match(deliveries.at(-1).text, /You are the lead of team "Lead 队"/)
 }
 
 console.log('ALL ROOM DISPATCH TESTS PASSED')

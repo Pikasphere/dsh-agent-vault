@@ -1,3 +1,19 @@
+## 2.2.4 — 2026-11-30
+
+修复「成员会话被归档后派单直接失败、项目卡死」，并把归档绑定的处理规则从「失败停车」改为「停车复活」。
+
+### 派发
+
+- **归档绑定不再把 attempt 置 failed**：成员/lead 的绑定会话已归档（插件 `archive.set` 的 weak/strong 或宿主 `workspaceRegistry.archivedSessionIds`，读失败按已归档处理）时，先保留归档并把所属智能体写回归档条目（`setLevel(..., { agentId })`，面板仍能在成员名下看到旧会话且 `visible:false`），再解绑、`sessionController.create({})` 开新会话、按 `agent.id === sessionId` 校验后绑定，把**同一份 brief** 投到新会话；attempt 正常进入 `running`。
+- **三路一致**：成员唤醒、讨论室 `@`（含无 @ 交给 lead）、lead relay 都走这条复活路径；从未绑定过会话的 lead 仍留在队列（B-18 不变），讨论室不再做归档预检（`dispatchArchived` 保留但正常为空）。
+- **边界**：`attempt.delivery` 已是 `sent` 时只跳过、不新建（消息早已发出，不能凭空造一个没人读过 brief 的会话）；宿主没有 `sessionController` 或创建失败时不做破坏性动作——绑定保留、任务留在 `queued`，成员仍可 `team_task_claim`；任何情况下都不向归档会话写入。
+- **并发**：同一成员的会话解析在派发器内按 `agentId` 合并 in-flight，并发的唤醒与房间 @ 不会给同一成员建出两个会话；解绑失败则不新建。
+
+### 测试与文档
+
+- `test-team-dispatch.mjs` / `test-room-dispatch.mjs` / `test-host.mjs` 的归档用例全部改写：旧会话零投递、恰好一个新会话收到 brief、绑定迁移、旧归档会话仍列在成员名下；新增「已 sent 不新建」「并发只建一个」「宿主归档无插件记录时补 weak」等回归。`npm test` 18 个套件全绿。
+- `docs/agent-teams.md` §5.2 / §6.3 / §7 / §10.1 同步新规则，并说明它与显式 `team.sessions.archive`（用户主动重置）的区别。
+
 ## 2.2.3 — 2026-11-29
 
 团队侧栏交互收口、归档会话免派发，以及侧栏隐藏会话不全的修复。

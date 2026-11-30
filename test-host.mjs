@@ -334,6 +334,27 @@ const archiveCalls = []
 const archiveFailures = new Set()
 const unarchiveCalls = []
 const createCalls = []
+// Deliveries the dispatcher makes through the fake host, keyed by session.
+const hostDeliveries = []
+const hostSessions = new Map()
+function hostAgent(sessionId) {
+  if (!hostSessions.has(sessionId)) {
+    const agent = {
+      id: sessionId,
+      inbox: { nextTurn: [], nextStep: [] },
+      followup(message) {
+        hostDeliveries.push({ sessionId, id: message.id, text: message.content[0].text })
+        agent.inbox.nextTurn.push(message)
+      },
+    }
+    hostSessions.set(sessionId, agent)
+  }
+  return hostSessions.get(sessionId)
+}
+// The wake path needs `resolveAgent`; the manual-claim flow below must stay
+// deterministic, so the harness only exposes it once the archived-dispatch block
+// asks for it (a live host always has it).
+let resolveAgents = false
 const archiveService = {
   archive: (sessionId, options) => {
     archiveCalls.push({ sessionId, options })
@@ -378,6 +399,9 @@ ctx.get = name => {
         createCalls.push(request)
         return Promise.resolve({ sessionId: 'session-created' })
       },
+      resolveAgent: sessionId => (resolveAgents
+        ? Promise.resolve({ agent: hostAgent(sessionId) })
+        : Promise.resolve(undefined)),
     }
   }
   if (name === 'workingDirectory') return { get: () => 'E:\\work' }
@@ -650,17 +674,19 @@ assert.equal(teamProjectView.ok, true)
 assert.equal(teamProjectView.value.tasks.some(row => row.id === httpTaskId), true)
 console.log('team http ok')
 
-// ── an archived member session is never woken and never replaced ───────────
+// ── an archived member session is revived, never written to ────────────────
 // The wiring under test: index.js hands `archives` and the host probe to the
-// dispatcher, so a parked session fails its queued attempt with the reason
-// instead of being written to (or silently replaced by a fresh session).
+// dispatcher, so a parked member conversation is retired (its archive entry
+// stamped with the owner, the binding dropped), one fresh session is opened and
+// the same brief is delivered there. Nothing fails; the project keeps moving.
+resolveAgents = true
 const archivedMemberSession = 'session-team-member'
 const createsBefore = createCalls.length
 const archivedAssign = await call('POST', '/op', { op: 'archive.set', args: { sessionId: archivedMemberSession, level: 'weak' } })
 assert.equal(archivedAssign.payload.ok, true)
 const parkedTask = (await call('POST', '/op', {
   op: 'team.task.create',
-  args: { project: httpProjectId, title: '归档成员的任务', brief: '不应该被投递', assignee: teamMember },
+  args: { project: httpProjectId, title: '归档成员的任务', brief: '换一个会话继续', assignee: teamMember },
 })).payload.value
 const parkedAssign = await call('POST', '/op', { op: 'team.task.assign', args: { project: httpProjectId, task: parkedTask.id, member: teamMember } })
 assert.equal(parkedAssign.payload.ok, true)
@@ -671,18 +697,41 @@ for (let attempt = 0; attempt < 40; attempt += 1) {
   if (parkedRow.status !== 'assigned') break
   await new Promise(resolve => setTimeout(resolve, 25))
 }
-assert.equal(parkedRow.status, 'failed', 'the queued attempt is parked, not left in the queue')
-assert.equal(parkedRow.attempts.at(-1).state, 'failed')
-assert.match(parkedRow.attempts.at(-1).report.summary, /is archived/)
-assert.match(parkedRow.attempts.at(-1).report.summary, new RegExp(archivedMemberSession))
-assert.equal(createCalls.length, createsBefore, 'no replacement session is created for the archived one')
+assert.equal(parkedRow.status, 'running', 'the attempt runs in the replacement session')
+assert.equal(parkedRow.attempts.at(-1).state, 'running')
+assert.equal(parkedRow.attempts.at(-1).sessionId, 'session-created', 'the attempt records the fresh session')
+assert.equal(createCalls.length, createsBefore + 1, 'exactly one replacement session is created')
+assert.equal(hostDeliveries.filter(item => item.sessionId === archivedMemberSession).length, 0, 'the archived session is never written to')
+assert.equal(hostDeliveries.filter(item => item.sessionId === 'session-created').length, 1, 'the brief reached the fresh session')
+assert.match(hostDeliveries.find(item => item.sessionId === 'session-created').text, /\[Team task\]/)
 
-// unarchiving makes the task assignable again (the binding was kept)
-const unarchivedMember = await call('POST', '/op', { op: 'archive.set', args: { sessionId: archivedMemberSession, level: '' } })
-assert.equal(unarchivedMember.payload.ok, true)
-const retried = await call('POST', '/op', { op: 'team.task.assign', args: { project: httpProjectId, task: parkedTask.id, member: teamMember } })
-assert.equal(retried.payload.ok, true)
-assert.equal(retried.payload.value.attempt.state, 'queued', 'the task is dispatchable again after unarchiving')
+// The binding moved; the parked conversation stays visible under its owner.
+const afterReviveGroups = (await call('POST', '/op', { op: 'bound.list', args: {} })).payload.value.agents
+const memberGroup = afterReviveGroups.find(agent => agent.agentId === teamMember)
+assert.ok(memberGroup !== undefined, 'the member still has a bound session')
+assert.equal(memberGroup.sessions.some(item => item.sessionId === archivedMemberSession), false, 'the archived session is unbound')
+assert.equal(memberGroup.sessions.some(item => item.sessionId === 'session-created'), true, 'the replacement is bound to the member')
+const memberSessions = (await call('POST', '/op', { op: 'agent.sessions', args: { id: teamMember } })).payload.value.sessions
+const parkedRowView = memberSessions.find(item => item.sessionId === archivedMemberSession)
+assert.ok(parkedRowView !== undefined, 'the archived conversation is still listed under the member')
+assert.equal(parkedRowView.archive, 'weak', 'with its level kept')
+assert.equal(parkedRowView.visible, false, 'but it is not a live session')
+
+// A second task reuses the replacement: no second session, still no write into
+// the parked one.
+const secondTask = (await call('POST', '/op', {
+  op: 'team.task.create',
+  args: { project: httpProjectId, title: '第二个任务', brief: '仍然用新会话', assignee: teamMember },
+})).payload.value
+await call('POST', '/op', { op: 'team.task.assign', args: { project: httpProjectId, task: secondTask.id, member: teamMember } })
+for (let attempt = 0; attempt < 40; attempt += 1) {
+  const view = (await call('POST', '/op', { op: 'team.project', args: { id: httpProjectId } })).payload.value
+  if (view.tasks.find(row => row.id === secondTask.id).status !== 'assigned') break
+  await new Promise(resolve => setTimeout(resolve, 25))
+}
+assert.equal(createCalls.length, createsBefore + 1, 'the revived binding is reused')
+assert.equal(hostDeliveries.filter(item => item.sessionId === 'session-created').length, 2)
+assert.equal(hostDeliveries.filter(item => item.sessionId === archivedMemberSession).length, 0)
 console.log('archived dispatch ok')
 
 // ── team.sessions.archive: reset a member's conversations ──────────────────

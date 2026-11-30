@@ -22,13 +22,16 @@
  * (the message may still land) instead of `failed`. The result is annotated on
  * the stored message as `dispatched`, `dispatchFailed` and `dispatchUncertain`.
  *
- * An archived session is not delivered to and is not replaced by a fresh one:
- * the mention is listed in `dispatchFailed` and `dispatchArchived` (with the
- * session id and the reason), the other targets are unaffected, and unarchiving
- * the session restores delivery for the next mention. The archive state comes
- * from the team dispatcher (`archivedSessionOf`) or from an injected
- * `isArchived(sessionId)` probe — both cover the plugin's own levels and the
- * host's native archive.
+ * An archived member conversation is not written to either, but it is no longer
+ * a dead end (rule changed 2026-11-30): the dispatcher retires the parked
+ * session and delivers the mention into a fresh one for the same agent. Room
+ * dispatch therefore does not pre-check the archive at all — asking here would
+ * mean skipping a member the dispatcher can reach, and would still have to
+ * duplicate the retire/create/bind sequence. `options.isArchived` is accepted
+ * for callers that still pass it and is deliberately not consulted; a target
+ * that really cannot be reached (no `sessionController`, `create` failed)
+ * comes back as `failed` with the dispatcher's reason, never as a write into
+ * the archived conversation.
  *
  * @module team/room-dispatch
  */
@@ -55,46 +58,7 @@ function normalizeMentions(text) {
 
 export function createRoomDispatch(options = {}) {
   const { rooms, store, dispatch, team } = options
-  const isArchived = typeof options.isArchived === 'function' ? options.isArchived : undefined
   const log = typeof options.log === 'function' ? options.log : () => {}
-
-  /** The bound session of an agent, or '' when it has none yet. */
-  function boundSessionOf(agentId) {
-    let sessionId = ''
-    try {
-      for (const row of store.listBindings()) {
-        if (row.agentId === agentId) sessionId = row.sessionId
-      }
-    } catch {
-      return ''
-    }
-    return sessionId
-  }
-
-  /**
-   * The session that would receive this agent's message when it is archived,
-   * otherwise ''. The dispatcher knows the bindings and the archive state; the
-   * injected probe covers tests and any caller that builds room dispatch alone.
-   */
-  function archivedSessionOf(agentId) {
-    if (dispatch !== undefined && dispatch !== null && typeof dispatch.archivedSessionOf === 'function') {
-      try {
-        const sessionId = dispatch.archivedSessionOf(agentId)
-        return typeof sessionId === 'string' ? sessionId : ''
-      } catch (error) {
-        log(`could not check the archive state of ${agentId}: ${String(error?.message ?? error)}`)
-      }
-    }
-    if (isArchived === undefined) return ''
-    const sessionId = boundSessionOf(agentId)
-    if (sessionId === '') return ''
-    try {
-      return isArchived(sessionId) === true ? sessionId : ''
-    } catch (error) {
-      log(`could not read the archive state of ${sessionId}: ${String(error?.message ?? error)}`)
-      return sessionId
-    }
-  }
   const deliveryTimeoutMs = Number.isFinite(options.deliveryTimeoutMs) && options.deliveryTimeoutMs > 0
     ? options.deliveryTimeoutMs
     : DELIVERY_TIMEOUT_MS
@@ -231,11 +195,14 @@ export function createRoomDispatch(options = {}) {
         'room dispatch',
       )
       if (result?.archived === true) {
-        // The dispatcher refused because the session is archived; report the
-        // archive rather than a generic failure.
+        // Only a caller-supplied dispatcher can still refuse this way; the
+        // built-in one revives an archived binding. Report the archive instead
+        // of a generic failure so the operator sees why nothing was delivered.
         return { outcome: 'archived', sessionId: String(result.sessionId ?? ''), reason: 'session archived' }
       }
-      return result?.delivered === true ? { outcome: 'delivered' } : { outcome: 'failed', reason: 'the host did not deliver it' }
+      return result?.delivered === true
+        ? { outcome: 'delivered' }
+        : { outcome: 'failed', reason: String(result?.skipped ?? 'the host did not deliver it') }
     } catch (error) {
       // A timeout is *not* a failure: the delivery may still be in flight or
       // already accepted. Saying "failed" would invite the user to resend it.
@@ -277,16 +244,7 @@ export function createRoomDispatch(options = {}) {
       .read({ id: room.id, limit: MAX_TRANSCRIPT + 1 })
       .messages.filter(item => item.id !== message.id)
       .slice(-MAX_TRANSCRIPT)
-    const jobFor = (row, text) => {
-      const archivedIn = archivedSessionOf(row.id)
-      return archivedIn === ''
-        ? { row, id: `vault-room:${room.id}:${message.id}:${row.id}`, text }
-        : {
-            row,
-            id: `vault-room:${room.id}:${message.id}:${row.id}`,
-            archived: { member: row.id, sessionId: archivedIn, reason: 'session archived; not delivered' },
-          }
-    }
+    const jobFor = (row, text) => ({ row, id: `vault-room:${room.id}:${message.id}:${row.id}`, text })
     const jobs = targets.map(row => jobFor(row, messageText(room, transcript, row, message.text)))
     if (project !== null) {
       const leadRow = agentRows().find(item => item.id === project.lead) ?? { id: project.lead, name: project.lead }
@@ -295,25 +253,24 @@ export function createRoomDispatch(options = {}) {
 
     // B-22: concurrent, bounded. `Promise.allSettled` keeps one refusal from
     // cancelling the rest, and the results are collected in job order so the
-    // annotation stays deterministic. Archived targets are decided before any
-    // delivery and never occupy the budget.
+    // annotation stays deterministic. Nothing is decided before delivery: an
+    // archived binding is revived by the dispatcher, not skipped here.
     const started = Date.now()
-    const live = jobs.map((job, index) => ({ job, index })).filter(item => item.job.archived === undefined)
-    const settled = await Promise.allSettled(live.map(item => runOne(item.job, started)))
+    const settled = await Promise.allSettled(jobs.map(job => runOne(job, started)))
     const dispatched = []
     const failed = []
     const uncertain = []
     const archived = []
-    const outcomes = new Map(live.map((item, position) => [item.index, position]))
     const record = (row, outcome) => {
       if (outcome.outcome === 'delivered') {
         dispatched.push(row)
         return
       }
       if (outcome.outcome === 'archived') {
-        // A refusal we can name: the target keeps its place in `failed` so an
-        // existing reader still sees "not delivered", and `archived` carries the
-        // session id and the reason for the panel and for tools.
+        // Defensive: a dispatcher built by a caller that still refuses archived
+        // sessions keeps its place in `failed` (an existing reader sees "not
+        // delivered") and names the session here. The built-in dispatcher
+        // revives instead, so this stays empty in practice.
         failed.push(row)
         archived.push({
           member: row,
@@ -332,12 +289,7 @@ export function createRoomDispatch(options = {}) {
       log(`room dispatch to ${row} failed: ${outcome.reason}`)
     }
     jobs.forEach((job, index) => {
-      if (job.archived !== undefined) {
-        record(job.row.id, { outcome: 'archived', sessionId: job.archived.sessionId })
-        return
-      }
-      const position = outcomes.get(index)
-      const entry = settled[position]
+      const entry = settled[index]
       record(job.row.id, entry.status === 'fulfilled'
         ? entry.value
         : { outcome: 'failed', reason: String(entry.reason ?? 'unknown') })

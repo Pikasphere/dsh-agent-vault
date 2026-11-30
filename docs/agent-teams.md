@@ -213,7 +213,7 @@ team_task_assign(task, member, note?):
 
 **身份校验**：`ensureSession` 复用已绑定会话时，会核对宿主返回的 Agent 确实属于该会话（`agent.id === sessionId`）。DSH 的 Agent 以所属会话命名，宿主并不知道 vault 的智能体 id，所以「vault id ↔ 会话」的归属只以 `bindings.json` 为准（一个会话一行）。2.2.1 曾把 `agent.id` 与 vault 智能体 id 比较，导致真实宿主上每次投递都被判为漂移而永久排队。
 
-**已归档会话不再被唤醒**：`ensureSession` 在复用绑定会话前先判归档（插件自身 `archive.set` 的 weak/strong 与 DSH 原生归档 `workspaceRegistry.archivedSessionIds` 任一命中即算），命中则既不 `resolve` 投递、也**不新建替代会话**（旧实现恰好在这里绕过了归档），而是把该 queued attempt 一次性记为 `failed` 并在 report 里写明「成员会话已归档，取消归档后再指派」——不进永久排队、不无限重试。取消归档后 `team_task_assign` 会开新 attempt 并恢复投递（绑定不删，归档状态是唯一开关）；relay 路径同样不写已归档的 lead 会话，report 留在队列等取消归档。
+**已归档的绑定会话：不投递，停车复活**（2026-11-30 规则变更）：`ensureSession` 在复用绑定会话前先判归档（插件自身 `archive.set` 的 weak/strong 与 DSH 原生归档 `workspaceRegistry.archivedSessionIds` 任一命中即算；读不出来按已归档处理，日志写明是哪一处读失败）。命中后**绝不向该会话投递**，但也**不再把 attempt 记为 `failed`**（那会把"会话被归档"变成"项目卡死"）：先用 `archives.setLevel(sessionId, 原级别或 weak, { agentId })` 给归档条目补上归属（面板仍能在该成员名下看到旧会话），再 `store.setBinding({ sessionId, agentId: '' })` 解绑，然后 `sessionController.create({})` 开新会话、校验 `agent.id === sessionId` 后绑定给该成员，把**同一份 brief** 投到新会话，attempt 正常进入 `running`。取消归档不再是解卡的必要条件；旧会话保持归档、不再被写入。宿主没有 `sessionController` 或 `create` 失败时不做破坏性动作（绑定保留、任务留在 `queued`，成员仍可 `team_task_claim`），任何情况下都不写进归档会话。
 
 **降级**：若目标 profile 不提供该 API，`dispatch` 停在 `assigned`，面板标「待成员领取」；成员用 `team_task_claim` 主动领任务，claim 后写 `sessionId` 并进入 `running`。降级路径必须能独立工作，不能成为死胡同。
 
@@ -264,7 +264,7 @@ team_task_report(task, state, summary, question?, files?)
 
 - `report` 写入 attempt + 事件，事务后入队 `relay`（key=`relay:${attempt.id}:${report.at}`）；
 - `relay` handler 把 summary + question 投给 lead 的会话（`followup`，幂等）；
-- lead 会话不存在或归档 → 停在队列；lead 回来时补投，不丢。
+- lead **从未绑定**会话 → 停在队列，lead 回来时补投，不丢；lead 的绑定会话**被归档** → 按 §10.1 复活（开新会话收报告），不写归档会话。
 
 ### 6.4 不轮询
 
@@ -279,7 +279,7 @@ lead 不需要主动查任务；report 与人的消息会自己到。lead 可用
   - **解析**：只认房间成员，按智能体 id 或注册显示名匹配，最长匹配优先；非成员、未知 @ 不唤醒（留在正文里）。
   - **派发**：复用 dispatch 的会话绑定与 `agent.followup`；成员没有会话就 `sessionController.create` 并 `setBinding`，即"在该智能体名下创建对话"。消息体含房间名、最近 10 条 transcript 与本条正文，并要求成员用 `agent_room say` 回投、团队任务用 `team_task_report` 汇报。
   - **幂等**：消息 id 固定为 `vault-room:<room>:<message>:<agent>`，重复投递只进一次；结果写回房间消息（`dispatched` / `dispatchFailed` / `dispatchUncertain`）。
-  - **已归档成员不投递**：@ 到已归档会话的成员时，不再唤醒也不新建替代会话；该目标进 `dispatchFailed` 并在 `dispatchArchived` 里带上会话 id 与原因（未归档的其他目标照常并发投递，互不影响），取消归档后再次 @ 即恢复。
+  - **已归档成员照常收到（换新会话）**：@ 到已归档会话的成员时，派发器按 §5.2 的规则把旧会话归档解绑、开新会话后照常投递，房间侧**不做归档预检**（`dispatchArchived` 字段保留但正常为空；只有自定义派发器仍拒绝时才填）。真正无法新建会话（无 `sessionController` / `create` 失败）时该目标进 `dispatchFailed` 并带原因，未归档的其他目标照常并发投递，互不影响。
   - **防连环**：只有人的消息触发派发；智能体在房间里互相 @ 不会唤醒彼此。
   - **面板**：房间消息下显示"已派发 → 成员"，房间页头显示所属团队；团队页显示绑定的房间、成员与任务。DSH 左栏的“智能体对话”列表同样按团队分组：未组队的智能体平铺，属于项目的智能体收进"团队项目"下拉（每个项目可折叠，★ 负责人、其余成员，成员名下的会话点击即开，项目行显示会话数）。
 主页面（智能体视图）也会展示队伍：未组队的智能体平铺，属于项目的智能体收进"团队项目"下拉栏——每个项目可展开，★ 标负责人、其余为成员，成员名下最多列 3 条已绑定会话（点击打开），项目行可跳到绑定的讨论室；选中智能体的头部显示"团队：项目 · 角色 · 讨论室"，正文顶部有队伍卡片列出负责人与全部成员，并可直接跳到团队页。
@@ -337,19 +337,28 @@ lead 不需要主动查任务；report 与人的消息会自己到。lead 可用
 - 会话归档：沿用 vault 的 archive 语义；「不销毁」= 智能体身份、任务历史、知识保留；会话可以归档以控制上下文。
 - 上下文成本：attempt 结束可建议归档该会话；长项目用 checkpoint（借用 `sleep.js` 的折叠思路，但不自动注入，只在面板/工具里可查）。
 
-### 10.1 重置成员会话（`team.sessions.archive`）
+### 10.1 归档绑定会话的派发复活（与 `team.sessions.archive` 的区别）
 
-显式的用户重置动作，args `{ project, member? }`（`member` 为空 = 项目全部 lead+members）：
+**规则（2026-11-30 变更，取代 `9d274a0` 的「失败停车」）**：一个仍有绑定的会话被归档后，派发既不写进去、也不再把 attempt 记成 `failed`——线上出现过「lead 连转三个成员全部 failed、项目卡死」的事故。
 
-1. 对成员的每条绑定会话先调宿主 `workspaceRegistry.archiveSession(sessionId, { stopActivity: true })`（与 `archive.set` 的 strong 路径同语义）；
-2. `archives.setLevel(sessionId, 'weak', { cwd, title, agentId })` —— 弱归档，旧会话仍能在该成员名下打开阅读；
-3. `store.setBinding({ sessionId, agentId: '' })` 解绑。
+1. **判归档**：插件 `archive.set` 的 weak/strong 或宿主原生归档（`workspaceRegistry.archivedSessionIds`）任一命中即算；读失败按已归档处理，日志写明是哪一处读失败。
+2. **保留归档**：`archives.setLevel(sessionId, level, { agentId })`——原来是什么级别就保留什么级别；只有宿主归档、插件没记录的，补 `weak`。归档条目带 `agentId` 后，面板的 `agent.sessions` 继续把旧会话列在该成员名下（`visible:false`），历史不丢。
+3. **解绑**：`store.setBinding({ sessionId, agentId: '' })`，下一轮不会再挑到它。
+4. **新建并投递**：`sessionController.create({})` → `resolveAgent` 校验 `agent.id === sessionId` → `setBinding` 给成员 → 同一份 brief / 房间消息 / report 投到新会话；成员唤醒的 attempt 正常 `running`。
 
-返回 `{ archived, sessions: [{ sessionId, agentId, level }], members, failed: [{ sessionId, agentId, error, message }] }`。单个会话失败不中断其余；已解绑/无绑定的成员计 0，可重复调用（幂等）；已归档项目拒绝（`project-archived`）。
+三路一致：
 
-**与「归档不影响派发」的兜底规则的区别**：`9d274a0` 规定「已归档但仍有绑定的会话绝不被唤醒，也不新建替代会话」——这条没变，避免把用户主动停放（park）的会话偷偷替换。重置之所以能解卡，是因为它是显式的用户动作：解绑后 `ensureSession` 看到「没有绑定」，走文档化的 create 分支开新会话，旧归档会话不会被唤醒。若只 `archive.set` 而不解绑，任务仍会按兜底规则失败并提示「is archived；unarchive 后重新 assign」——两条路径不要混。
+| 路径 | 行为 |
+|---|---|
+| 成员唤醒 `wake` | 归档绑定 → 复活后投递 brief，attempt `running`；`attempt.delivery` 已是 `sent` 的边角情况**不新建**（消息早已发出，只跳过、不 fail） |
+| 讨论室 `@`（含无 @ 交给 lead） | 与成员唤醒同一条 `ensureSession(create: true)`，归档成员照常收到、lead handoff 也照常到达；房间侧不做归档预检，`dispatchArchived` 保留但为空 |
+| lead relay | `ensureSession(lead, { create: false, createOnArchived: true })`：归档的 lead 开新会话收报告；**从未绑定**的 lead 仍留在队列（B-18 不变） |
 
-重置后的弱归档会话：`agent.sessions`（面板该智能体名下）仍列出（`visible:false`、`archive:'weak'`，`agentId` 由 archive 元数据保留），但 `bound.list`/侧栏不再显示；需要继续用它就重新绑定，否则下次派单开新会话。
+并发/重入：同一成员的会话解析在派发器内按 `agentId` 合并成一次 in-flight，并发的唤醒与房间 @ 不会给同一成员建出两个会话；解绑失败则不新建（宁可留在队列）。同一智能体存在多条绑定时（面板可在已有会话的智能体名下再建一条，复活也会加一条），派发优先选**未归档**的那条；只有全部绑定都归档时才复活，避免把仍可用的会话搁在一边又开第三条。
+
+**与显式 `team.sessions.archive`（用户主动重置）的区别**：两者都会解绑并开新会话，但重置是**用户动作**——args `{ project, member? }`，先对每条绑定会话调宿主 `workspaceRegistry.archiveSession(sessionId, { stopActivity: true })`，再 `archives.setLevel(sessionId, 'weak', { cwd, title, agentId })`，最后解绑；返回 `{ archived, sessions: [{ sessionId, agentId, level }], members, failed: [{ sessionId, agentId, error, message }] }`，单个失败不中断其余、可重复调用、已归档项目拒绝（`project-archived`）。复活则**不动宿主归档状态、只补归属**，是派发遇到归档时的自动兜底。一句话：重置用于「我现在就要换干净上下文」，复活用于「会话被别人/面板归档了但项目还要继续」。
+
+**失败面**：宿主没有 `sessionController`（降级 profile）时，成员侧保持原行为——绑定不动、attempt 留在 `queued`，成员仍可 `team_task_claim`；讨论室把该目标记 `failed` 并带原因。任何情况下都不会写入归档会话。
 
 ## 11. 安全与边界
 

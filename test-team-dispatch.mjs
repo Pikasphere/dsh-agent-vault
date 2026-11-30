@@ -193,8 +193,10 @@ function scenario(name, options = {}) {
   const sessions = new Map()
   const behaviour = {}
   const created = []
+  const logs = []
   // Session ids the plugin-level archive store reports as weak/strong.
   const archived = new Set(options.archived ?? [])
+  const setLevels = []
   const agentOf = sessionId => {
     if (!sessions.has(sessionId)) {
       const agentId = bindings.get(sessionId) ?? sessionId
@@ -229,19 +231,35 @@ function scenario(name, options = {}) {
     team: createTeam({ rootDir, agents: () => agents }),
     store: {
       listBindings: () => [...bindings].map(([sessionId, agentId]) => ({ sessionId, agentId })),
-      setBinding: ({ sessionId, agentId }) => bindings.set(sessionId, agentId),
+      // Real semantics: an empty agentId unbinds (store.js deletes the row).
+      setBinding: ({ sessionId, agentId }) => {
+        if (agentId === '') bindings.delete(sessionId)
+        else bindings.set(sessionId, agentId)
+      },
     },
     bindings,
     deliveries,
     sessions,
     created,
     archived,
+    setLevels,
+    logs,
     behaviour,
     ctx,
+    log: message => logs.push(message),
     rootDir,
     // Real semantics: `levelOf` answers 'weak' for an archived session and ''
-    // for a live one, exactly like archive.js.
-    archives: { levelOf: sessionId => (archived.has(String(sessionId)) ? 'weak' : '') },
+    // for a live one, exactly like archive.js. `setLevel` records the owner the
+    // dispatcher stamps on a parked session and keeps `levelOf` in step.
+    archives: {
+      levelOf: sessionId => (archived.has(String(sessionId)) ? 'weak' : ''),
+      setLevel: (sessionId, level, meta = {}) => {
+        setLevels.push({ sessionId: String(sessionId), level, meta })
+        if (level === '' || level === null || level === undefined) archived.delete(String(sessionId))
+        else archived.add(String(sessionId))
+        return level
+      },
+    },
   }
 }
 
@@ -476,7 +494,12 @@ async function settle(dispatch, rounds = 10) {
   assert.equal(s.team.pendingDispatches().length, 1)
 }
 
-// ── an archived member session is not woken, and is not replaced ────────────
+// ── an archived member session is parked and revived, never written to ──────
+// Rule changed 2026-11-30: parking the conversation and failing the attempt left
+// a project stuck whenever a member's session was archived out from under it.
+// The dispatcher now keeps the parked conversation (with its owner stamped on
+// the archive entry), unbinds it, opens one fresh session and delivers the same
+// brief there; the attempt runs.
 {
   const s = scenario('archived-member', { archived: ['sess-beta'] })
   const p = s.team.createProject({ name: '归档成员', lead: 'alpha', members: ['beta'], capacity: 2 })
@@ -486,32 +509,38 @@ async function settle(dispatch, rounds = 10) {
     store: s.store,
     team: s.team,
     archives: s.archives,
-    log: () => {},
+    log: s.log,
     retryMs: 1,
   })
   await settle(dispatch)
-  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 0, 'the archived session is not woken')
-  assert.deepEqual(s.created, [], 'no replacement session is created for the archived one')
-  const row = s.team.project(p.id).tasks[0]
-  assert.equal(row.status, 'failed', 'the queued attempt is parked, not left in the queue')
-  assert.equal(row.attempts[0].state, 'failed')
-  assert.match(row.attempts[0].report.summary, /is archived/, 'the report says why')
-  assert.match(row.attempts[0].report.summary, /sess-beta/, 'and which session')
-  assert.match(row.attempts[0].report.summary, /assign the task again/)
-  assert.equal(s.team.pendingDispatches().length, 0, 'no permanent pending row')
-  assert.equal(typeof row.attempts[0].relayedAt, 'string', 'the failure report reached the lead')
-  assert.equal(s.team.pendingRelays().length, 0)
-  assert.ok(s.deliveries.some(item => item.agentId === 'alpha' && /is archived/.test(item.text)))
-  dispatch.stop()
 
-  // Unarchiving is the only switch: assigning again delivers (the binding stayed).
-  s.archived.delete('sess-beta')
-  await s.team.assignTask({ project: p.id, task: task.id, member: 'beta', by: 'alpha' })
-  const resumed = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: () => {}, retryMs: 1 })
-  await resumed.drain()
-  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 1, 'delivery resumes after unarchiving')
-  assert.equal(s.team.project(p.id).tasks[0].status, 'running')
-  resumed.stop()
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-beta').length, 0, 'the archived session is never written to')
+  assert.deepEqual(s.created, ['sess-created-1'], 'exactly one replacement session is created')
+  assert.equal(s.bindings.get('sess-created-1'), 'beta', 'the replacement is bound to the member')
+  assert.equal(s.bindings.has('sess-beta'), false, 'the archived session is unbound so it cannot be picked again')
+  assert.deepEqual(s.setLevels, [{ sessionId: 'sess-beta', level: 'weak', meta: { agentId: 'beta' } }],
+    'the parked conversation keeps its level and gains its owner')
+  assert.match(s.logs.join('\n'), /retiring it and creating a replacement/)
+
+  const row = s.team.project(p.id).tasks[0]
+  assert.equal(row.status, 'running', 'the attempt runs instead of failing')
+  assert.equal(row.attempts[0].state, 'running')
+  assert.equal(row.attempts[0].sessionId, 'sess-created-1', 'the attempt records the fresh session')
+  assert.equal(row.attempts[0].report, undefined, 'no failed report is written')
+  assert.equal(s.team.pendingDispatches().length, 0, 'nothing stays queued')
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-created-1').length, 1, 'the brief reached the fresh session')
+  assert.match(s.deliveries.find(item => item.sessionId === 'sess-created-1').text, /\[Team task\]/)
+
+  // The new binding is the member's session from now on: a second task reuses
+  // it and creates nothing, and the parked conversation still gets nothing.
+  const second = await s.team.createTask({ project: p.id, title: '第二个', brief: 'c', assignee: 'beta', createdBy: 'alpha' })
+  await s.team.assignTask({ project: p.id, task: second.id, member: 'beta', by: 'alpha' })
+  await settle(dispatch)
+  assert.equal(s.created.length, 1, 'the revived binding is reused')
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-created-1').length, 2, 'the second task reaches the same session')
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-beta').length, 0, 'the archived session still gets nothing')
+  assert.equal(s.setLevels.length, 1, 'the archive entry is stamped once, not on every pass')
+  dispatch.stop()
 }
 
 // ── a reset (weak archive + unbind) lets the next assign create a session ───
@@ -554,7 +583,51 @@ async function settle(dispatch, rounds = 10) {
   dispatch.stop()
 }
 
-// ── the host's native archive (registry array) is honoured too ─────────────
+// ── a brief that already went out is not re-sent after the session is archived
+// The edge case the revival must not "fix" by inventing a session: the message
+// landed in the old conversation long ago, so the attempt is skipped, not failed.
+{
+  const s = scenario('sent-then-archived')
+  const p = s.team.createProject({ name: '已发出后归档', lead: 'alpha', members: ['beta'], capacity: 2 })
+  const task = await s.team.createTask({ project: p.id, title: 'x', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const file = path.join(s.rootDir, 'projects', p.id, 'tasks.json')
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+  doc.tasks[0].attempts[0].delivery = { state: 'sent', at: new Date().toISOString() }
+  fs.writeFileSync(file, JSON.stringify(doc, null, 2), 'utf8')
+  s.archived.add('sess-beta')
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: s.log, retryMs: 1 })
+  await dispatch.drain()
+  assert.equal(s.created.length, 0, 'no session is invented for a brief that already went out')
+  assert.equal(s.bindings.get('sess-beta'), 'beta', 'the archived binding is left alone')
+  assert.deepEqual(s.setLevels, [], 'the parked entry is not touched either')
+  const row = s.team.project(p.id).tasks[0]
+  assert.equal(row.status, 'assigned', 'the task stays queued instead of failing')
+  assert.equal(row.attempts[0].report, undefined, 'no failed report')
+  assert.equal(row.attempts[0].delivery.state, 'sent', 'the delivery record is untouched')
+  dispatch.stop()
+}
+
+// ── concurrent deliveries for one archived member create one session ───────
+// A wake and a room mention can race on the same archived binding; the in-flight
+// map keeps them on one replacement instead of two conversations.
+{
+  const s = scenario('archived-concurrent', { archived: ['sess-beta'] })
+  const p = s.team.createProject({ name: '并发复活', lead: 'alpha', members: ['beta'], capacity: 2 })
+  await s.team.createTask({ project: p.id, title: 'x', brief: 'b', createdBy: 'alpha' })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: s.log, retryMs: 1 })
+  const [one, two] = await Promise.all([
+    dispatch.deliver('beta', { id: 'vault-room:r:m:1:beta', text: 'one' }),
+    dispatch.deliver('beta', { id: 'vault-room:r:m:2:beta', text: 'two' }),
+  ])
+  assert.equal(s.created.length, 1, 'one replacement session for one member')
+  assert.equal(one.sessionId, two.sessionId, 'both deliveries share it')
+  assert.equal(s.bindings.get('sess-created-1'), 'beta')
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-beta').length, 0, 'the archived session is never written to')
+  assert.equal(s.setLevels.length, 1, 'the archive entry is stamped once')
+  dispatch.stop()
+}
+
+// ── the host's native archive (registry array) is revived the same way ─────
 {
   const s = scenario('host-archived')
   const p = s.team.createProject({ name: '宿主归档', lead: 'alpha', members: ['beta'], capacity: 2 })
@@ -565,42 +638,84 @@ async function settle(dispatch, rounds = 10) {
     store: s.store,
     team: s.team,
     isArchived: sessionId => hostArchived.includes(String(sessionId)),
-    log: () => {},
+    log: s.log,
     retryMs: 1,
   })
-  await dispatch.drain()
-  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 0)
-  assert.deepEqual(s.created, [])
-  assert.equal(s.team.project(p.id).tasks[0].status, 'failed')
+  await settle(dispatch)
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-beta').length, 0, 'the host-archived session is never written to')
+  assert.deepEqual(s.created, ['sess-created-1'], 'a replacement session carries the brief')
+  assert.equal(s.team.project(p.id).tasks[0].status, 'running', 'the attempt runs instead of failing')
+  assert.equal(s.team.project(p.id).tasks[0].attempts[0].sessionId, 'sess-created-1')
+  assert.equal(s.bindings.has('sess-beta'), false, 'the host-archived session is unbound')
+  assert.equal(s.setLevels.length, 0, 'no plugin archive store was passed, so no level is invented')
+  const second = await s.team.createTask({ project: p.id, title: 'h2', brief: 'b2', assignee: 'beta', createdBy: 'alpha' })
+  await s.team.assignTask({ project: p.id, task: second.id, member: 'beta', by: 'alpha' })
+  await settle(dispatch)
+  assert.equal(s.created.length, 1, 'the revived binding is reused')
   dispatch.stop()
-  hostArchived.length = 0
-  await s.team.assignTask({ project: p.id, task: task.id, member: 'beta', by: 'alpha' })
-  const resumed = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, isArchived: id => hostArchived.includes(String(id)), log: () => {}, retryMs: 1 })
-  await resumed.drain()
-  assert.equal(s.deliveries.filter(item => item.agentId === 'beta').length, 1)
-  resumed.stop()
 }
 
-// ── an archived lead session keeps the relay queued instead of writing to it ──
+// ── an archived member on a host that cannot create: queue, never write ────
+// Reviving is only possible when the host can open a session. Without a
+// sessionController the task stays queued for the manual claim path — it is
+// still not written into the parked conversation and not failed.
+{
+  const s = scenario('archived-no-create', { archived: ['sess-beta'] })
+  const p = s.team.createProject({ name: '无法新建', lead: 'alpha', members: ['beta'], capacity: 2 })
+  await s.team.createTask({ project: p.id, title: 'c', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const noCreateCtx = { get: name => (name === 'sessionPersistence' ? { flush: async () => {} } : undefined) }
+  const dispatch = createTeamDispatch({ ctx: noCreateCtx, store: s.store, team: s.team, archives: s.archives, log: s.log, retryMs: 1 })
+  await dispatch.drain()
+  assert.equal(s.deliveries.length, 0, 'nothing is delivered')
+  assert.equal(s.bindings.get('sess-beta'), 'beta', 'the binding is kept when the replacement cannot be created')
+  const row = s.team.project(p.id).tasks[0]
+  assert.equal(row.status, 'assigned', 'the task stays queued for the claim path')
+  assert.equal(row.attempts[0].state, 'queued')
+  assert.equal(row.attempts[0].report, undefined, 'nothing is failed')
+  dispatch.stop()
+}
+
+// ── when an agent has several bindings, a live one beats the archived one ──
+// The panel can create a second conversation under an agent that already has
+// one, and a revide adds another; picking the archived row would open a third
+// conversation and leave the live one unusable.
+{
+  const s = scenario('archived-plus-live', { archived: ['sess-beta'] })
+  s.bindings.set('sess-beta-live', 'beta')
+  const p = s.team.createProject({ name: '双绑定', lead: 'alpha', members: ['beta'], capacity: 2 })
+  await s.team.createTask({ project: p.id, title: 'v', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: s.log, retryMs: 1 })
+  await dispatch.drain()
+  dispatch.stop()
+  assert.deepEqual(s.created, [], 'the live binding is reused, no session is created')
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-beta').length, 0, 'the archived binding is not written to')
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-beta-live').length, 1, 'the brief lands in the live binding')
+  assert.equal(s.bindings.has('sess-beta'), true, 'the archived binding is left alone while a live one exists')
+  assert.equal(s.team.project(p.id).tasks[0].status, 'running')
+}
+
+// ── an archived lead session is revived so the report reaches a live one ───
+// The relay may not invent a lead conversation out of nothing (B-18, tested
+// above), but a lead whose bound session was archived gets a replacement — the
+// report must not wait for a person to unarchive the old conversation.
 {
   const s = scenario('archived-lead', { archived: ['sess-alpha'] })
   const p = s.team.createProject({ name: '归档 lead', lead: 'alpha', members: ['beta'], capacity: 2 })
   const task = await s.team.createTask({ project: p.id, title: 'r', brief: 'b', assignee: 'beta', createdBy: 'alpha' })
   await s.team.claimTask({ project: p.id, task: task.id, agent: 'beta' })
   await s.team.reportTask({ project: p.id, task: task.id, agent: 'beta', state: 'ready', summary: '好了' })
-  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: () => {}, retryMs: 1 })
+  const dispatch = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: s.log, retryMs: 1 })
   await dispatch.drain()
-  assert.equal(s.deliveries.filter(item => item.agentId === 'alpha').length, 0, 'the archived lead is not written to')
-  assert.equal(s.team.pendingRelays().length, 1, 'the report stays queued')
-  assert.equal(s.team.project(p.id).tasks[0].attempts[0].relayedAt, undefined)
+  assert.equal(s.deliveries.filter(item => item.sessionId === 'sess-alpha').length, 0, 'the archived lead session is never written to')
+  assert.deepEqual(s.created, ['sess-created-1'], 'the lead gets one replacement conversation')
+  const leadDelivery = s.deliveries.find(item => item.sessionId === 'sess-created-1')
+  assert.ok(leadDelivery !== undefined, 'the report reaches the replacement')
+  assert.match(leadDelivery.text, /\[Team report\]/)
+  assert.deepEqual(s.setLevels, [{ sessionId: 'sess-alpha', level: 'weak', meta: { agentId: 'alpha' } }],
+    'the parked lead conversation keeps its owner')
+  assert.equal(s.team.pendingRelays().length, 0, 'the report is no longer queued')
+  assert.equal(typeof s.team.project(p.id).tasks[0].attempts[0].relayedAt, 'string')
   dispatch.stop()
-  // Unarchiving the lead lets the queued report through on the next pass.
-  s.archived.delete('sess-alpha')
-  const resumed = createTeamDispatch({ ctx: s.ctx, store: s.store, team: s.team, archives: s.archives, log: () => {}, retryMs: 1 })
-  await resumed.drain()
-  assert.equal(s.deliveries.filter(item => item.agentId === 'alpha').length, 1)
-  assert.equal(s.team.pendingRelays().length, 0)
-  resumed.stop()
 }
 
 fs.rmSync(scratch, { recursive: true, force: true })
