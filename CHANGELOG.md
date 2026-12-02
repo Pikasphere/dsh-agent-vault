@@ -1,3 +1,25 @@
+## 2.3.0 — 2026-12-02
+
+会话原文默认退出 RAG 混合检索（行为变更），并修掉每步注入与面板状态两个性能热点。
+
+### 召回隔离（行为变更）
+
+- **默认混合检索不再包含会话原文**：`agent_recall` / `memory.recall` 的 `source:''` 只覆盖 journal / 记忆日志 / 知识库。新增 `recall.sessions`（默认 `false`，面板「回忆 → 会话原文进入混合检索」）显式开启后才加入，且只加入**本人 + 与当前会话同一 cwd/workspace** 的会话；无当前会话或 cwd 缺失一律不加。归属依据是会话头的 `cwd`（团队项目只存 lead/members，attempt 的 `sessionId` 只覆盖被派发的成员会话，`archives.json` 有 cwd 无 project id）。
+- **`source:'session'` 保留为定向读取**：带 `sessionId` 时只读该条，必须属于本人（跨智能体抛 `not-owned`，不再静默返回空）；不带 id 时要求当前会话并按 workspace 过滤。旧的「无 sessionId 就返回本人全部会话」不再成立。
+- **会话向量移除**：`vectorSources` 只接受 journal/log，旧的 `index/sessions/**` 不读取、不迁移；强归档时的目录清理保留。响应新增 `sessionScope`（enabled/basis/workspace/reason）与命中行 `ownerBasis`。
+- 提示词与 `agent_recall` 工具描述同步；README、`docs/memory-recall-v2.md`、`docs/embedding-local.md` 更新。实测索引体积 36.87MB→4.30MB（sessions 12.58MB→0），查询 82→5.9ms。
+
+### 性能
+
+- **每步注入不再全量 `store.state()`**：`buildPrompt` 只读本会话绑定 agent（`settings` + `resolveVault` + `readMemory`），320ms→0.15ms/步；注入体积与文案不变。
+- **`store.state()` 一次扫描**：原先每个 vault 各解析 326 个知识文件（62 vault → ~315ms）；改为一次 `readEntries` + `agentId` 计数表，真库副本实测 p50 6.7ms，返回字段与顺序不变。
+- **面板/HTTP 状态缓存**：`withStateCache`（30s TTL + 8 个 store 写操作立即作废），`/state` 热路径 345→0.85ms，`op(state)` 668→1.6ms，recall 热搜索 372→64ms。
+- 新增 `docs/PERF.md` 与 `scripts/perf-layers.mjs`（分层测量：注入/钩子/启动/召回/轮询，真实数据副本上可复现）。
+
+### 测试
+
+- `test-recall.mjs` 新增隔离矩阵（默认排除、定向、`not-owned`、同 workspace、未知 workspace、诊断字段）；`test-store.mjs` 新增「计数与逐条过滤一致 + 增删立即可见」；`test-host.mjs` 增加写后 `/state` 立即反映断言。`npm test` 全部套件通过。
+
 ## 2.2.4 — 2026-11-30
 
 修复「成员会话被归档后派单直接失败、项目卡死」，并把归档绑定的处理规则从「失败停车」改为「停车复活」。
