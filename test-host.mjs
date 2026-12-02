@@ -201,6 +201,12 @@ const written = await call('POST', '/op', {
 })
 assert.equal(written.status, 200)
 const entry = written.payload.value.entry
+// withStateCache must drop the cached /state as soon as a write lands, or a
+// panel would show an agent with 0 knowledge right after it saved an entry.
+assert.equal(written.payload.state.vaults.find(item => item.id === id).knowledgeCount, 1)
+const freshAfterWrite = await call('GET', '/state')
+assert.equal(freshAfterWrite.payload.state.vaults.find(item => item.id === id).knowledgeCount, 1)
+assert.equal(freshAfterWrite.payload.state.knowledgeCount, 1)
 
 const searched = await call('POST', '/op', { op: 'knowledge.search', args: { id, query: 'acl' } })
 assert.equal(searched.payload.value.entries.length, 1)

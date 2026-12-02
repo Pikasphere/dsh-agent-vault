@@ -67,6 +67,59 @@ function modelJobStatus() {
  */
 const inFlightOps = new Set()
 
+/**
+ * `store.state()` re-reads the registry, every memory file and — the expensive
+ * part — every knowledge entry once per vault (`knowledgeCount`). On a real
+ * profile that is ~315 ms. Two callers pay it repeatedly: the HTTP surface
+ * (every `/state` poll and every `/op` response) and, before this cache, the
+ * prompt section (rebuilt at every model step).
+ *
+ * The cache is invalidated by every store mutation this instance performs, so
+ * the panel still sees its own writes immediately; the TTL only bounds how
+ * long an out-of-process edit (a CLI agent on the same root) can stay invisible.
+ */
+const STATE_CACHE_MS = 30000
+const STATE_MUTATORS = new Set([
+  'writeMemory',
+  'saveSettings',
+  'createAgent',
+  'updateAgent',
+  'deleteAgent',
+  'saveKnowledge',
+  'deleteKnowledge',
+  'setBinding',
+])
+
+export function withStateCache(store) {
+  const slot = { at: 0, value: null }
+  const read = () => {
+    const now = Date.now()
+    if (slot.value !== null && now - slot.at < STATE_CACHE_MS) return slot.value
+    slot.at = now
+    slot.value = store.state()
+    return slot.value
+  }
+  const drop = () => {
+    slot.value = null
+    slot.at = 0
+  }
+  return new Proxy(store, {
+    get(target, property, receiver) {
+      if (property === 'state') return read
+      if (property === '__dropStateCache') return drop
+      const value = Reflect.get(target, property, receiver)
+      if (typeof value !== 'function' || !STATE_MUTATORS.has(property)) return value
+      return (...args) => {
+        try {
+          return value.apply(target, args)
+        } finally {
+          drop()
+        }
+      }
+    },
+  })
+}
+
 async function runExclusive(key, fn) {
   if (inFlightOps.has(key)) throw new MemoryError('busy', `${key} is already running; wait for it to finish`)
   inFlightOps.add(key)
@@ -133,13 +186,13 @@ async function startModelDownload(modelsDir, onDone) {
 }
 
 export function apply(ctx, config = {}) {
-  const store = createStore({
+  const store = withStateCache(createStore({
     rootDir: typeof config.memoryDir === 'string' && config.memoryDir.trim() !== '' ? config.memoryDir : defaultRoot(),
     knowledgeDir: typeof config.knowledgeDir === 'string' ? config.knowledgeDir : '',
     memoryLimit: config.memoryLimit,
     entryLimit: config.entryLimit,
     resolveTitle: sessionId => sessionTitleOf(ctx, sessionId),
-  })
+  }))
 
   // Boot marker: proves which code path and which memory root this process
   // actually loaded. Cheap, one line per start.
@@ -407,22 +460,42 @@ function buildPrompt(store, sessionId) {
     '- `agent_recall` searches the material above (journal, memory log, knowledge, and the conversations this agent owned); `agent_alias` maintains the alias table it folds into queries, for names people say but never write.',
     '- Earlier turns of this conversation may have been folded away to keep the context small. The folded text is archived and searchable: when you need a detail from the beginning, call `agent_recall` with `source: \'session\'` (or `journal`) instead of guessing.',
   ]
-  let active
+  // This section is rebuilt at every model step (`systemPrompt.assemble()`
+  // runs once per pre-step), so it must not call `store.state()`: that re-reads
+  // every knowledge entry once per vault (~315 ms on a 62-vault profile) for
+  // data the section needs for exactly one agent. Read that agent directly.
+  let bound = ''
   try {
-    active = store.state()
+    bound = sessionId === '' ? '' : store.bindingOf(sessionId)
   } catch {
-    return lines.join('\n')
+    bound = ''
   }
-  const bound = sessionId === '' ? '' : store.bindingOf(sessionId)
-  const chosen = bound !== '' ? bound : active.activeVault
+  let chosen = bound
+  if (chosen === '') {
+    try {
+      const settings = store.settings()
+      chosen = typeof settings.activeVault === 'string' ? settings.activeVault : ''
+    } catch {
+      chosen = ''
+    }
+  }
+  let vault = null
+  if (chosen !== '') {
+    try {
+      const found = store.resolveVault({ id: chosen })
+      if (found !== null && typeof found === 'object' && String(found.id ?? '') !== '') vault = found
+      else chosen = ''
+    } catch {
+      chosen = ''
+    }
+  }
   if (chosen === '') {
     lines.push('- No agent is selected right now, so memory writes will ask for an `id` and new knowledge entries will record no contributor; pick one for this conversation, or set a default in the Agents panel.')
     return lines.join('\n')
   }
-  const vault = active.vaults.find(item => item.id === chosen)
   const origin = bound !== '' ? 'bound to this conversation' : 'the default agent'
   lines.push('', `Current agent: **${vault?.name ?? chosen}** (id: \`${chosen}\`, ${origin}) — memory and new knowledge entries are attributed to it.`)
-  const memory = boundedMemory(String(vault?.memory ?? '').trim(), store.memoryLimit)
+  const memory = boundedMemory(String(vault === null ? '' : store.readMemory(chosen)).trim(), store.memoryLimit)
   if (memory !== '') {
     lines.push(
       '',
