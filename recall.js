@@ -33,6 +33,7 @@ import { createEmbedder } from './embed.js'
 import { createVectors } from './vectors.js'
 import { createAccess } from './access.js'
 import { assertSessionId, safeChild } from './safe-path.js'
+import { MemoryError } from './store.js'
 import { writeAtomic } from './fs-atomic.js'
 
 export const SOURCES = ['journal', 'log', 'knowledge', 'session']
@@ -73,6 +74,12 @@ export const RECALL_DEFAULTS = {
   // Which layers the vector index covers. Conversations are opt-in: embedding
   // them multiplies the row count and adds noise (measured in the same doc).
   vectorSources: ['journal', 'log'],
+  // Conversation originals are *not* part of the default mixed search: an agent
+  // that worked in several projects would otherwise leak an old project's
+  // transcript into the current one (2026-12-02). Explicit `source:'session'`
+  // and this opt-in switch are the only ways in; both are scoped to the
+  // caller's own sessions.
+  sessions: false,
   rrfK: 20,
   titleWeight: 0,
   heat: 0.25,
@@ -229,13 +236,17 @@ export function createRecall(options = {}) {
     merged.sessionMinCosine = Number.isFinite(sessionFloor)
       ? Math.min(Math.max(sessionFloor, 0), 1)
       : RECALL_DEFAULTS.sessionMinCosine
-    const allowed = ['journal', 'log', 'session']
+    // Session vectors are gone (V4/RAG isolation): old indexes are ignored,
+    // never migrated. Keeping 'session' out of this list is what makes an
+    // existing settings.json with it quietly normalize on the next read.
+    const allowed = ['journal', 'log']
     const sources = Array.isArray(merged.vectorSources)
       ? [...new Set(merged.vectorSources.filter(src => allowed.includes(src)))]
       : [...RECALL_DEFAULTS.vectorSources]
     // journal and log are always embedded: they are the agent's own record and
     // cost little. A config that names neither keeps the default pair.
     merged.vectorSources = sources.length === 0 ? [...RECALL_DEFAULTS.vectorSources] : sources
+    merged.sessions = merged.sessions === true
     const rrfK = Number(merged.rrfK)
     merged.rrfK = Number.isFinite(rrfK) ? Math.min(Math.max(Math.round(rrfK), 1), 200) : RECALL_DEFAULTS.rrfK
     const titleWeight = Number(merged.titleWeight)
@@ -561,40 +572,114 @@ export function createRecall(options = {}) {
     return entries
   }
 
-  /** Transcripts of the sessions this agent owns; `transcripts.js` has its own cache. */
+  /**
+   * Normalise a workspace path for comparison. Sessions record `cwd`; the same
+   * directory on Windows is case-insensitive, on Linux it is not. Trailing and
+   * doubled separators are cosmetic.
+   */
+  function normalizeWorkspace(cwd) {
+    let text = String(cwd ?? '').trim()
+    if (text === '') return ''
+    text = text.replace(/\\/g, '/').replace(/\/+$/, '')
+    if (text.length > 1 && /^[A-Za-z]:$/.test(text.slice(0, 2))) text = text.toLowerCase()
+    return process.platform === 'win32' ? text.toLowerCase() : text
+  }
+
+  /** One decorated recall entry for a transcript chunk. */
+  function sessionEntry(entry) {
+    return decorate({
+      id: entry.id,
+      src: 'session',
+      at: entry.at,
+      title: entry.title,
+      text: entry.text,
+      tags: [],
+      sessionId: entry.sessionId,
+      // Kept so a hit can be pinned to the block it came from instead of the
+      // best-matching message anywhere in the session.
+      ...(Array.isArray(entry.span) ? { span: entry.span } : {}),
+      ...(Number.isFinite(Number(entry.round)) ? { round: Number(entry.round) } : {}),
+    })
+  }
+
+  /** Legacy path for `open()`: own sessions, no workspace filter (panel detail). */
   function sessionEntries(agentId) {
     if (transcripts === null) return []
-    return transcripts.entries(agentId).map(entry =>
-      decorate({
-        id: entry.id,
-        src: 'session',
-        at: entry.at,
-        title: entry.title,
-        text: entry.text,
-        tags: [],
-        sessionId: entry.sessionId,
-        // Kept so a hit can be pinned to the block it came from instead of the
-        // best-matching message anywhere in the session.
-        ...(Array.isArray(entry.span) ? { span: entry.span } : {}),
-        ...(Number.isFinite(Number(entry.round)) ? { round: Number(entry.round) } : {}),
-      }),
-    )
+    return transcripts.entries(agentId).map(sessionEntry)
+  }
+
+  /**
+   * Which own sessions may enter a search (2026-12-02 isolation rules).
+   *
+   * Ownership is `transcripts.entries(agentId)` — journal/checkpoint
+   * `meta.sessionId` plus `bindings.json`, never a directory guess. The project
+   * key is the transcript header's `cwd`: it is the only per-session field that
+   * exists for every conversation. Team projects store lead/members only and
+   * archive entries carry `cwd` + `agentId` but no project id, so neither can
+   * answer "same project?" for sessions that were never dispatched as attempts.
+   *
+   * Rules:
+   *   - mixed search: sessions only when `recall.sessions === true`, and only
+   *     own sessions in the *current* session's workspace;
+   *   - `source:'session'` without an id: own sessions in the current
+   *     workspace (same rule);
+   *   - `source:'session'` with an id: exactly that own session (explicit read),
+   *     never combined with others;
+   *   - no current session / unknown workspace -> nothing is allowed.
+   */
+  function sessionScope(agentId, source, sessionId, settings, candidates) {
+    const explicit = source === 'session'
+    const enabled = explicit || (source === '' && settings.sessions === true)
+    const base = { enabled: false, basis: '', workspace: '', reason: 'disabled', allowed: 0, currentSession: String(sessionId ?? ''), ids: null }
+    if (!enabled) return base
+    if (transcripts === null) {
+      if (explicit) throw new MemoryError('transcripts-disabled', 'conversation transcripts are disabled in settings')
+      return { ...base, reason: 'transcripts-disabled' }
+    }
+    const own = new Map()
+    for (const row of candidates ?? []) {
+      const id = String(row?.sessionId ?? '')
+      if (id === '' || own.has(id)) continue
+      own.set(id, normalizeWorkspace(row?.cwd))
+    }
+    if (explicit && sessionId !== '') {
+      if (!own.has(sessionId)) throw new MemoryError('not-owned', `session ${sessionId} is not owned by this agent`)
+      return { enabled: true, basis: 'explicit-session', workspace: own.get(sessionId), reason: 'ok', allowed: 1, currentSession: sessionId, ids: new Set([sessionId]) }
+    }
+    if (sessionId === '') return { ...base, reason: 'no-current-session' }
+    if (!own.has(sessionId)) {
+      if (explicit) throw new MemoryError('not-owned', `session ${sessionId} is not owned by this agent`)
+      return { ...base, reason: 'not-owned' }
+    }
+    const workspace = own.get(sessionId)
+    if (workspace === '') {
+      if (explicit) throw new MemoryError('workspace-unknown', 'this conversation has no recorded workspace, so session recall is disabled')
+      return { ...base, reason: 'workspace-unknown' }
+    }
+    const ids = new Set()
+    for (const [id, cwd] of own) if (cwd !== '' && cwd === workspace) ids.add(id)
+    return { enabled: true, basis: 'workspace', workspace, reason: 'ok', allowed: ids.size, currentSession: sessionId, ids }
   }
 
   /**
    * Session text is scoped to the conversation it came from: a journal note
    * belongs to the agent and is readable from any of its conversations, but a
-   * transcript belongs to exactly one. `sessionId === ''` means "the agent's
-   * sessions" and exists only for the panel and for reindex.
+   * transcript belongs to exactly one. `sessionRows` is the already-scoped and
+   * decorated set from `sessionScope`; `null` is the legacy panel-open path
+   * (own sessions, no search).
    */
-  function collect(agentId, source, sessionId = '') {
+  function collect(agentId, source, sessionId = '', sessionRows = null) {
     const entries = []
     if (source === '' || source === 'journal') entries.push(...journalEntries(agentId))
     if (source === '' || source === 'log') entries.push(...logEntries(agentId))
     if (source === '' || source === 'knowledge') entries.push(...knowledgeEntries())
     if (source === '' || source === 'session') {
-      const sessions = sessionEntries(agentId)
-      entries.push(...(sessionId === '' ? sessions : sessions.filter(entry => entry.sessionId === sessionId)))
+      if (sessionRows !== null) {
+        entries.push(...(sessionId === '' ? sessionRows : sessionRows.filter(entry => entry.sessionId === sessionId)))
+      } else {
+        const sessions = sessionEntries(agentId)
+        entries.push(...(sessionId === '' ? sessions : sessions.filter(entry => entry.sessionId === sessionId)))
+      }
     }
     return entries
   }
@@ -667,7 +752,6 @@ export function createRecall(options = {}) {
     } catch {
       return { removed: false }
     }
-    sessionStores.delete(key)
     let removed = false
     try {
       if (fs.existsSync(dir)) {
@@ -678,34 +762,6 @@ export function createRecall(options = {}) {
       return { removed: false }
     }
     return { removed }
-  }
-
-  /**
-   * One vector file per conversation, under index/sessions/<id>/. Keeping
-   * transcripts out of the shared file is what makes "conversation text is
-   * readable only from that conversation" true at the storage level too — and
-   * it means a search in one conversation never re-embeds another's rows.
-   */
-  const sessionStores = new Map()
-  function vectorsForSession(sessionId) {
-    if (sessionId === '') return null
-    const key = assertSessionId(sessionId)
-    const cached = sessionStores.get(key)
-    if (cached !== undefined) return cached
-    let rootDir
-    try {
-      rootDir = safeChild(root, 'index', 'sessions', key)
-    } catch {
-      return null
-    }
-    const created = createVectors({
-      rootDir,
-      embedder,
-      model: options.model,
-      sources: ['session'],
-    })
-    sessionStores.set(key, created)
-    return created
   }
 
   /**
@@ -861,7 +917,21 @@ export function createRecall(options = {}) {
     // Reject a hostile/typo id once, at the entry point: every downstream sink
     // (session filter, per-session vectors) must only ever see a legal segment.
     if (sessionId !== '') assertSessionId(sessionId)
-    const collected = collect(agentId, source, sessionId).filter(
+    // Conversation originals are opt-in and workspace-scoped (2026-12-02). The
+    // scope is computed before collection so a disabled/unknown scope cannot
+    // accidentally fall back to "all own sessions".
+    const wantsSessions = source === 'session' || (source === '' && settings.sessions === true)
+    let sessionRows = []
+    let sessionScopeInfo = { enabled: false, basis: '', workspace: '', reason: 'disabled', allowed: 0, currentSession: sessionId }
+    if (wantsSessions) {
+      const candidates = transcripts === null ? [] : transcripts.entries(agentId)
+      sessionScopeInfo = sessionScope(agentId, source, sessionId, settings, candidates)
+      if (sessionScopeInfo.ids !== null && sessionScopeInfo.ids.size > 0) {
+        sessionRows = candidates.filter(entry => sessionScopeInfo.ids.has(entry.sessionId)).map(sessionEntry)
+      }
+      sessionScopeInfo = { ...sessionScopeInfo, ids: undefined }
+    }
+    const collected = collect(agentId, source, source === 'session' ? sessionId : '', sessionRows).filter(
       entry => withArchives || entry.archive !== true,
     )
     const entries = since === 0 ? collected : collected.map(entry => trimToSince(entry, since)).filter(entry => entry !== null)
@@ -939,22 +1009,10 @@ export function createRecall(options = {}) {
     if (useSemantic && query !== '') {
       vectors.setTitleWeight(settings.titleWeight)
       await syncVectors(false, settings)
-      sims = await vectors.score(collect(agentId, '', sessionId), query)
-      if (sessionId !== '' && settings.vectorSources.includes('session')) {
-        const scoped = collect(agentId, 'session', sessionId)
-        if (scoped.length > 0) {
-          const scopedStore = vectorsForSession(sessionId)
-          if (scopedStore !== null) {
-            vectors.setSources(['journal', 'log'])
-            await scopedStore.sync(scoped)
-            const extra = await scopedStore.score(scoped, query)
-            for (const [key, value] of extra) {
-              const previous = sims.get(key)
-              if (previous === undefined || value > previous) sims.set(key, value)
-            }
-          }
-        }
-      }
+      // Sessions are never embedded: the vector store covers journal/log only,
+      // so scoring the already-filtered candidate set cannot surface an
+      // `index/sessions/**` row from an old project.
+      sims = await vectors.score(entries, query)
     }
 
     const RRF_K = settings.rrfK
@@ -1012,6 +1070,19 @@ export function createRecall(options = {}) {
       .filter(row => row.entry !== undefined)
       .sort((a, b) => b.score - a.score)
 
+    const annotate = rows => rows.map(row => (
+      row.src === 'session'
+        ? { ...row, ownerBasis: sessionScopeInfo.basis, workspace: sessionScopeInfo.workspace }
+        : row
+    ))
+    const scopeOut = {
+      enabled: sessionScopeInfo.enabled === true,
+      basis: sessionScopeInfo.basis,
+      workspace: sessionScopeInfo.workspace,
+      reason: sessionScopeInfo.reason,
+      currentSession: sessionScopeInfo.currentSession,
+      sessions: sessionScopeInfo.allowed,
+    }
     if (!graph) {
       const page = diversify(groupSessions(ranked), settings).slice(0, limit)
       recordExposure(page)
@@ -1020,7 +1091,8 @@ export function createRecall(options = {}) {
         mode,
         total: ranked.length,
         expand: 0,
-        results: page.map(row => withChunks(withHit(resultOf(row.entry, row.score, row.via, row.why, tokens), row.entry, tokens, since), row.chunks)),
+        sessionScope: scopeOut,
+        results: annotate(page.map(row => withChunks(withHit(resultOf(row.entry, row.score, row.via, row.why, tokens), row.entry, tokens, since), row.chunks))),
       }
     }
 
@@ -1037,7 +1109,8 @@ export function createRecall(options = {}) {
       mode,
       total: final.length,
       expand: 1,
-      results: page.map(row => withChunks(withHit(resultOf(row.entry, row.score, row.via, row.why, tokens), row.entry, tokens, since), row.chunks)),
+      sessionScope: scopeOut,
+      results: annotate(page.map(row => withChunks(withHit(resultOf(row.entry, row.score, row.via, row.why, tokens), row.entry, tokens, since), row.chunks))),
     }
   }
 
@@ -1090,7 +1163,11 @@ export function createRecall(options = {}) {
     const knowledge = knowledgeEntries().length
     sources.knowledge = knowledge
     total += knowledge
-    const sessions = sessionEntries('')
+    // Reading every session is expensive and, by default, pointless: the mixed
+    // index no longer contains conversation originals. Only the explicit
+    // opt-in counts them (and even then they stay lexical — no session vectors).
+    const settings = recallSettings()
+    const sessions = transcripts !== null && settings.sessions === true ? sessionEntries('') : []
     sources.session = sessions.length
     total += sessions.length
     aliases.ensure()
@@ -1134,13 +1211,24 @@ export function createRecall(options = {}) {
       sources: persisted?.sources ?? {},
       cached,
       mode: settings.mode,
-      // The panel edits these three in place (§7.4/§7.5); reporting them keeps
-      // the UI from carrying a second copy of the defaults.
+      // The panel edits these in place (§7.4/§7.5); reporting them keeps the UI
+      // from carrying a second copy of the defaults. `sessions` is the
+      // conversation-original switch (default false, 2026-12-02).
       settings: {
         heat: settings.heat,
         dedupe: settings.dedupe,
         mmr: settings.mmr,
         titleWeight: settings.titleWeight,
+        sessions: settings.sessions === true,
+        vectorSources: settings.vectorSources,
+      },
+      // What the isolation layer is doing right now: originals only enter the
+      // mixed index when `settings.sessions` is on, always scoped by workspace.
+      sessionScope: {
+        enabled: settings.sessions === true,
+        basis: 'workspace',
+        vectors: false,
+        transcripts: transcripts !== null,
       },
       semantic: semanticStatus(),
     }

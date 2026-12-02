@@ -277,19 +277,19 @@ for (const row of (await recall.search({ id: agent.id, query: 'dsh-agent-vault',
     { seq: 3, role: 'user', at: '2026-10-20T10:02:00.000Z', text: '好' },
   ]
   const stub = {
-    entries: () => [{ id: 'session-x', sessionId: 'session-x', at: '2026-10-20T10:01:00.000Z', title: '会话 X', text: messages.map(item => item.text).join(' ') }],
+    entries: () => [{ id: 'session-x', sessionId: 'session-x', at: '2026-10-20T10:01:00.000Z', title: '会话 X', cwd: '/tmp/proj-a', text: messages.map(item => item.text).join(' ') }],
     messagesOf: sessionId => (sessionId === 'session-x' ? messages : []),
     all: sessionId => (sessionId === 'session-x' ? messages : []),
     list: () => [],
     root: '',
   }
   const scoped = createRecall({ rootDir: store.root, store, journals, transcripts: stub })
-  const found = await scoped.search({ id: 'demo-agent', query: 'zstd 解析器', source: 'session' })
+  const found = await scoped.search({ id: 'demo-agent', query: 'zstd 解析器', source: 'session', sessionId: 'session-x' })
   assert.equal(found.results.length, 1)
   assert.equal(found.results[0].hit?.seq, 2, 'hit points at the matching message')
   assert.equal(found.results[0].hit?.role, 'assistant')
   assert.ok(found.results[0].hit.text.includes('zstd'))
-  const missed = await scoped.search({ id: 'demo-agent', query: '完全不存在的词', source: 'session' })
+  const missed = await scoped.search({ id: 'demo-agent', query: '完全不存在的词', source: 'session', sessionId: 'session-x' })
   assert.equal(missed.results.length, 0)
   assert.deepEqual(scoped.messages('session-x').map(item => item.seq), [1, 2, 3])
 
@@ -321,6 +321,7 @@ for (const row of (await recall.search({ id: agent.id, query: 'dsh-agent-vault',
       id: 'session-y',
       src: 'session',
       sessionId: 'session-y',
+      cwd: '/tmp/proj-b',
       at: '2026-06-02T10:01:00.000Z',
       title: '混合日期块',
       text: messages.map(item => `${item.role === 'user' ? '用户' : '助手'}：${item.text}`).join('\n'),
@@ -332,12 +333,12 @@ for (const row of (await recall.search({ id: agent.id, query: 'dsh-agent-vault',
     root: '',
   }
   const mixed = createRecall({ rootDir: store.root, store, journals, vectors: false, transcripts: stub })
-  const mayOnly = await mixed.search({ id: 'demo-agent', query: '琥珀色 缓存', source: 'session', since: '2026-06-01T00:00:00.000Z' })
+  const mayOnly = await mixed.search({ id: 'demo-agent', query: '琥珀色 缓存', source: 'session', sessionId: 'session-y', since: '2026-06-01T00:00:00.000Z' })
   assert.equal(mayOnly.results.length, 0, 'may text inside a june block is not resurrected')
-  const june = await mixed.search({ id: 'demo-agent', query: '杜松盒子', source: 'session', since: '2026-06-01T00:00:00.000Z' })
+  const june = await mixed.search({ id: 'demo-agent', query: '杜松盒子', source: 'session', sessionId: 'session-y', since: '2026-06-01T00:00:00.000Z' })
   assert.equal(june.results.length, 1, 'the june message still matches')
   assert.equal(june.results[0].hit?.seq, 12, 'the hit stays inside the filtered range')
-  const may = await mixed.search({ id: 'demo-agent', query: '琥珀色', source: 'session', since: '2026-05-01T00:00:00.000Z' })
+  const may = await mixed.search({ id: 'demo-agent', query: '琥珀色', source: 'session', sessionId: 'session-y', since: '2026-05-01T00:00:00.000Z' })
   assert.equal(may.results.length, 1, 'a may floor still finds the may text')
 }
 
@@ -367,7 +368,7 @@ for (const row of (await recall.search({ id: agent.id, query: 'dsh-agent-vault',
   const explicit = await recall.search({ id: agent.id, query: 'anything', mode: 'hybrid' })
   assert.equal(explicit.mode, 'hybrid', 'an explicit mode overrides the setting')
   store.saveSettings({ recall: { mode: 'hybrid' } })
-  assert.deepEqual(store.state().recall, { mode: 'hybrid', lexicalWeight: 0.6, semanticWeight: 0.4, minCosine: 0.45, sessionMinCosine: 0.55, vectorSources: ['journal', 'log'], rrfK: 20, titleWeight: 0, heat: 0.25, dedupe: 0, mmr: 0 })
+  assert.deepEqual(store.state().recall, { mode: 'hybrid', lexicalWeight: 0.6, semanticWeight: 0.4, minCosine: 0.45, sessionMinCosine: 0.55, vectorSources: ['journal', 'log'], rrfK: 20, titleWeight: 0, heat: 0.25, dedupe: 0, mmr: 0, sessions: false })
 }
 
 // ── access counters (2.0.0-beta.4) ──────────────────────────────────────────
@@ -531,17 +532,101 @@ for (const row of (await recall.search({ id: agent.id, query: 'dsh-agent-vault',
     journals,
     transcripts: {
       entries: () => [
-        { id: 'session-1#900', src: 'session', at: '2026-06-01T00:00:00.000Z', title: '会话', tags: [], text: '上下文 归档 新结论', sessionId: 'session-1', span: [900, 900] },
+        { id: 'session-1#900', src: 'session', at: '2026-06-01T00:00:00.000Z', title: '会话', tags: [], cwd: '/tmp/proj-c', text: '上下文 归档 新结论', sessionId: 'session-1', span: [900, 900] },
       ],
       messagesOf: () => messages,
     },
     vectors: false,
     embedder: null,
   })
-  const found = await scoped.search({ id: agent.id, query: '上下文 归档', source: 'session' })
+  const found = await scoped.search({ id: agent.id, query: '上下文 归档', source: 'session', sessionId: 'session-1' })
   assert.equal(found.results[0]?.hit?.seq, 900, 'evidence stays inside the matched block')
-  const cut = await scoped.search({ id: agent.id, query: '上下文 归档', source: 'session', since: '2026-01-01T00:00:00.000Z' })
+  const cut = await scoped.search({ id: agent.id, query: '上下文 归档', source: 'session', sessionId: 'session-1', since: '2026-01-01T00:00:00.000Z' })
   assert.equal(cut.results[0]?.hit?.seq, 900, 'recent evidence survives the since filter')
+}
+
+// ── RAG 会话隔离（2026-12-02）──────────────────────────────────────────────
+// Default mixed search must not contain conversation originals even when the
+// transcript source is enabled. Opt-in mixed recall and explicit `source:
+// 'session'` are scoped to the caller's own sessions in the *same workspace*.
+{
+  const rows = [
+    { id: 'session-own-old#1', src: 'session', sessionId: 'session-own-old', cwd: '/tmp/old-project', at: '2026-01-01T00:00:00.000Z', title: '旧项目会话', text: '旧项目专属标记 OLDPROJECT', span: [1, 1] },
+    { id: 'session-own-new#1', src: 'session', sessionId: 'session-own-new', cwd: '/tmp/new-project', at: '2026-06-01T00:00:00.000Z', title: '新项目会话', text: '新项目专属标记 NEWPROJECT', span: [1, 1] },
+    { id: 'session-own-new2#1', src: 'session', sessionId: 'session-own-new2', cwd: '/tmp/new-project/', at: '2026-05-01T00:00:00.000Z', title: '同工作区旧会话', text: '同工作区标记 SAMEPROJECT', span: [1, 1] },
+    { id: 'session-own-nows#1', src: 'session', sessionId: 'session-own-nows', cwd: '', at: '2026-05-01T00:00:00.000Z', title: '无工作区', text: '无工作区标记 UNKNOWNWS', span: [1, 1] },
+    { id: 'session-foreign#1', src: 'session', sessionId: 'session-foreign', cwd: '/tmp/new-project', at: '2026-05-01T00:00:00.000Z', title: '别人的会话', text: '别的智能体标记 FOREIGNONLY', span: [1, 1] },
+  ]
+  const owners = {
+    'session-own-old': 'demo-agent',
+    'session-own-new': 'demo-agent',
+    'session-own-new2': 'demo-agent',
+    'session-own-nows': 'demo-agent',
+    'session-foreign': 'other-agent',
+  }
+  const stub = {
+    entries: agentId => rows.filter(row => (agentId === '' ? true : owners[row.sessionId] === agentId)),
+    messagesOf: () => [],
+    all: () => [],
+    list: () => [],
+    root: '',
+  }
+  const isolated = createRecall({ rootDir: store.root, store, journals, vectors: false, transcripts: stub })
+  const sessionRowsOf = result => result.results.filter(row => row.src === 'session')
+
+  // Default: no conversation originals, with or without a current session.
+  store.saveSettings({ recall: { sessions: false } })
+  const mixedDefault = await isolated.search({ id: 'demo-agent', query: 'OLDPROJECT', sessionId: 'session-own-new' })
+  assert.equal(sessionRowsOf(mixedDefault).length, 0, 'mixed search excludes sessions by default')
+  assert.equal(mixedDefault.sessionScope.enabled, false)
+  assert.equal(mixedDefault.sessionScope.reason, 'disabled')
+  const mixedNoSession = await isolated.search({ id: 'demo-agent', query: 'OLDPROJECT' })
+  assert.equal(sessionRowsOf(mixedNoSession).length, 0, 'no current session cannot pull sessions in')
+  assert.equal(mixedNoSession.sessionScope.reason, 'disabled')
+
+  // Explicit targeted read: own session, exactly that one.
+  const targeted = await isolated.search({ id: 'demo-agent', query: 'NEWPROJECT', source: 'session', sessionId: 'session-own-new' })
+  assert.equal(sessionRowsOf(targeted).length, 1)
+  assert.equal(sessionRowsOf(targeted)[0].sessionId, 'session-own-new')
+  assert.equal(sessionRowsOf(targeted)[0].ownerBasis, 'explicit-session')
+  // Own session in another workspace: explicit single-session read is allowed,
+  // but it can never bring a second session or another project's text with it.
+  const oldOwn = await isolated.search({ id: 'demo-agent', query: 'OLDPROJECT', source: 'session', sessionId: 'session-own-old' })
+  assert.deepEqual(sessionRowsOf(oldOwn).map(row => row.sessionId), ['session-own-old'])
+  // Another agent's session id is an explicit error, not a silent empty list.
+  await assert.rejects(
+    () => isolated.search({ id: 'demo-agent', query: 'FOREIGNONLY', source: 'session', sessionId: 'session-foreign' }),
+    error => error?.code === 'not-owned',
+  )
+  // Explicit source without a current session: nothing can be attributed.
+  const noCurrent = await isolated.search({ id: 'demo-agent', query: 'NEWPROJECT', source: 'session' })
+  assert.equal(sessionRowsOf(noCurrent).length, 0)
+  assert.equal(noCurrent.sessionScope.reason, 'no-current-session')
+
+  // Opt-in mixed recall: only same-workspace own sessions, annotated.
+  store.saveSettings({ recall: { sessions: true } })
+  const enabled = await isolated.search({ id: 'demo-agent', query: 'SAMEPROJECT', sessionId: 'session-own-new' })
+  assert.equal(enabled.sessionScope.enabled, true)
+  assert.equal(enabled.sessionScope.basis, 'workspace')
+  assert.equal(enabled.sessionScope.workspace, '/tmp/new-project')
+  assert.ok(sessionRowsOf(enabled).length >= 1)
+  assert.ok(sessionRowsOf(enabled).every(row => ['session-own-new', 'session-own-new2'].includes(row.sessionId)))
+  assert.ok(sessionRowsOf(enabled).every(row => row.ownerBasis === 'workspace' && row.workspace === '/tmp/new-project'))
+  const stillNoOld = await isolated.search({ id: 'demo-agent', query: 'OLDPROJECT', sessionId: 'session-own-new' })
+  assert.equal(sessionRowsOf(stillNoOld).length, 0, 'an old project is never mixed into the current one')
+  const unknownWorkspace = await isolated.search({ id: 'demo-agent', query: 'UNKNOWNWS', sessionId: 'session-own-nows' })
+  assert.equal(sessionRowsOf(unknownWorkspace).length, 0)
+  assert.equal(unknownWorkspace.sessionScope.reason, 'workspace-unknown')
+  const panelMixed = await isolated.search({ id: 'demo-agent', query: 'SAMEPROJECT' })
+  assert.equal(sessionRowsOf(panelMixed).length, 0, 'agent-level panel search has no workspace to compare')
+  assert.equal(panelMixed.sessionScope.reason, 'no-current-session')
+  store.saveSettings({ recall: { sessions: false } })
+
+  // Diagnostics: the switch and the "no session vectors" guarantee are visible.
+  const state = isolated.state()
+  assert.equal(state.settings.sessions, false)
+  assert.equal(state.sessionScope.vectors, false)
+  assert.deepEqual(state.settings.vectorSources, ['journal', 'log'])
 }
 
 console.log('ALL RECALL TESTS PASSED')

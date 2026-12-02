@@ -108,11 +108,11 @@ assert.throws(
 )
 
 // recall defaults survive an empty file, and a partial patch keeps the rest
-assert.deepEqual(store.state().recall, { mode: 'hybrid', lexicalWeight: 0.6, semanticWeight: 0.4, minCosine: 0.45, sessionMinCosine: 0.55, vectorSources: ['journal', 'log'], rrfK: 20, titleWeight: 0, heat: 0.25, dedupe: 0, mmr: 0 })
+assert.deepEqual(store.state().recall, { mode: 'hybrid', lexicalWeight: 0.6, semanticWeight: 0.4, minCosine: 0.45, sessionMinCosine: 0.55, vectorSources: ['journal', 'log'], rrfK: 20, titleWeight: 0, heat: 0.25, dedupe: 0, mmr: 0, sessions: false })
 store.saveSettings({ recall: { mode: 'lexical' } })
-assert.deepEqual(store.state().recall, { mode: 'lexical', lexicalWeight: 0.6, semanticWeight: 0.4, minCosine: 0.45, sessionMinCosine: 0.55, vectorSources: ['journal', 'log'], rrfK: 20, titleWeight: 0, heat: 0.25, dedupe: 0, mmr: 0 })
+assert.deepEqual(store.state().recall, { mode: 'lexical', lexicalWeight: 0.6, semanticWeight: 0.4, minCosine: 0.45, sessionMinCosine: 0.55, vectorSources: ['journal', 'log'], rrfK: 20, titleWeight: 0, heat: 0.25, dedupe: 0, mmr: 0, sessions: false })
 store.saveSettings({ recall: { mode: 'sideways', minCosine: 9, lexicalWeight: -3 } })
-assert.deepEqual(store.state().recall, { mode: 'lexical', lexicalWeight: 0, semanticWeight: 0.4, minCosine: 1, sessionMinCosine: 0.55, vectorSources: ['journal', 'log'], rrfK: 20, titleWeight: 0, heat: 0.25, dedupe: 0, mmr: 0 })
+assert.deepEqual(store.state().recall, { mode: 'lexical', lexicalWeight: 0, semanticWeight: 0.4, minCosine: 1, sessionMinCosine: 0.55, vectorSources: ['journal', 'log'], rrfK: 20, titleWeight: 0, heat: 0.25, dedupe: 0, mmr: 0, sessions: false })
 store.saveSettings({ recall: { rrfK: 0 } })
 assert.equal(store.state().recall.rrfK, 1)
 store.saveSettings({ recall: { rrfK: 9999 } })
@@ -255,6 +255,41 @@ console.log('delete ok')
   const tilde = createStore({ rootDir: '~/dsh-batch1-tilde', knowledgeDir: '~/dsh-batch1-kb' })
   assert.equal(tilde.root, path.join(os.homedir(), 'dsh-batch1-tilde'))
   assert.equal(tilde.state().knowledgeDir, path.join(os.homedir(), 'dsh-batch1-kb'))
+}
+
+// state() builds every vault's knowledge count from ONE scan of the knowledge
+// directory: the counts must match a per-agent filter of allKnowledge(), and
+// adding/deleting an entry must be visible on the next state().
+{
+  const countRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-counts-'))
+  const countStore = createStore({ rootDir: countRoot, knowledgeDir: path.join(countRoot, 'kb') })
+  const makers = []
+  for (let index = 0; index < 6; index += 1) makers.push(countStore.createAgent({ name: `Counter ${index}` }))
+  for (let index = 0; index < 20; index += 1) {
+    countStore.saveKnowledge({ id: makers[index % makers.length].id, title: `entry ${index}`, content: `body ${index}` })
+  }
+  const snapshot = countStore.state()
+  const all = countStore.allKnowledge()
+  assert.equal(snapshot.vaults.length, 6)
+  assert.equal(snapshot.knowledgeCount, all.length, 'the total comes from the same scan')
+  for (const vault of snapshot.vaults) {
+    const expected = all.filter(entry => entry.agent === vault.id).length
+    assert.equal(vault.knowledgeCount, expected, `${vault.id} count matches a per-agent filter`)
+  }
+  // random sample of 5 vaults, same assertion
+  const sample = snapshot.vaults.slice().sort(() => Math.random() - 0.5).slice(0, 5)
+  for (const vault of sample) {
+    assert.equal(vault.knowledgeCount, all.filter(entry => entry.agent === vault.id).length)
+  }
+  const owner = makers[0].id
+  const before = countStore.state().vaults.find(vault => vault.id === owner).knowledgeCount
+  const extra = countStore.saveKnowledge({ id: owner, title: 'late entry', content: 'written after the snapshot' })
+  assert.equal(countStore.state().vaults.find(vault => vault.id === owner).knowledgeCount, before + 1)
+  assert.equal(countStore.state().knowledgeCount, all.length + 1)
+  countStore.deleteKnowledge({ entry: extra.entry })
+  assert.equal(countStore.state().vaults.find(vault => vault.id === owner).knowledgeCount, before)
+  assert.equal(countStore.state().knowledgeCount, all.length)
+  fs.rmSync(countRoot, { recursive: true, force: true })
 }
 
 fs.rmSync(scratch, { recursive: true, force: true })

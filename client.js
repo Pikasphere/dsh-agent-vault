@@ -301,7 +301,7 @@ window.__ModuleLoader__.load({
         recallSrcLog: '记忆',
         recallSrcKnowledge: '知识库',
         transcripts: '对话入索引',
-        transcriptsHint: '把本智能体交接过的会话（以及绑定到它的会话）里的用户与助手文本编进索引，供「回忆」检索；工具输出与推理过程不入库，密钥会被打码，每个会话最多 12000 字。改动需重启宿主才彻底生效。',
+        transcriptsHint: '允许读取本智能体交接过/绑定过的会话文本（源数据开关）。混合检索默认不包含会话原文，需另开「会话原文进入混合检索」；工具输出与推理过程不入库，密钥会被打码。改动需重启宿主才彻底生效。',
         sleepTitle: '自动压缩与持续折叠（总开关）',
         sleepHint: '开启后，在回合结束或会话空闲检查时，按下方条件尝试压缩；不会改动正在生成的会话。总开关不等于开启持续压缩：还需设置大于 0 的持续压缩目标，或打开「每轮都折叠」。两者都未启用时，只在达到应急阈值后尝试。归档折叠会把旧内容移出工作上下文，保留摘要或指针，后续细节需通过召回读取。',
         sleepThreshold: '应急压缩触发阈值（tokens）',
@@ -351,8 +351,8 @@ window.__ModuleLoader__.load({
         recallModeFallback: '词法优先',
         recallModeHint: '混合 = 关键词 + 本地向量（日志层），语义相似度低于阈值的候选会被丢弃。词法优先 = 关键词有结果就不再调用向量，只在关键词一条都找不出时才用语义。',
         recallModeSaved: '排序模式已保存',
-        recallSessionVectors: '对话也进语义索引',
-        recallSessionVectorsHint: '把会话内容也做向量化。会话是最吵的一层，行数会翻倍、命中质量会降，所以默认关闭；打开后会话内容的语义相似度要过更高的门槛（0.55）才单独入选。改动后需要重建索引。',
+        recallSessionOriginals: '会话原文进入混合检索',
+        recallSessionOriginalsHint: '默认关闭：混合检索只搜笔记、记忆日志与知识库，旧项目的会话原文不会混进当前上下文。打开后只加入「本人 + 同一工作区」的会话，仍不做向量化（旧的 index/sessions 向量不读取）；定向读取用 source: session。',
         recallTuning: '排序微调',
         recallTuningSave: '保存',
         recallHeat: '热度加权',
@@ -637,7 +637,7 @@ window.__ModuleLoader__.load({
         recallSrcLog: 'memory',
         recallSrcKnowledge: 'knowledge',
         transcripts: 'Index conversations',
-        transcriptsHint: 'Index the user and assistant text of sessions this agent handed off or is bound to, so recall can search them. Tool results and reasoning stay out, secrets are masked, and each session is capped at 12000 characters. Changes need a host restart to fully apply.',
+        transcriptsHint: 'Allow reading the text of sessions this agent handed off or is bound to (source switch). Mixed recall does NOT include conversation originals unless the separate session switch is on; tool results and reasoning stay out, secrets are masked. Changes need a host restart to fully apply.',
         sleepTitle: 'Automatic compaction and continuous folding (master switch)',
         sleepHint: 'When enabled, checks at turn end or while idle attempt compaction under the conditions below; sessions that are generating are left alone. This switch alone does not enable continuous folding: set a positive context target or enable Fold every turn. With neither, only the emergency threshold triggers an attempt. Archive folding moves old material out of the working context and leaves a summary or pointer; use recall for details later.',
         sleepThreshold: 'Emergency compaction threshold (tokens)',
@@ -687,8 +687,8 @@ window.__ModuleLoader__.load({
         recallModeFallback: 'Lexical first',
         recallModeHint: 'Hybrid = keywords + local vectors over the journal layer; candidates below the cosine floor are dropped. Lexical first = keywords when they match, vectors only when they match nothing.',
         recallModeSaved: 'Ranking mode saved',
-        recallSessionVectors: 'Embed conversations too',
-        recallSessionVectorsHint: 'Vectorise conversation text as well. Conversations are the noisiest layer — twice the rows and weaker hits — so it stays off by default; when on, a conversation row needs a higher cosine (0.55) to enter on similarity alone. Rebuild the index after changing it.',
+        recallSessionOriginals: 'Mix conversation originals into recall',
+        recallSessionOriginalsHint: 'Off by default: mixed search covers notes, the memory log and the knowledge base, so an older project\'s transcript cannot leak into the current context. When on, only the agent\'s own sessions in the same workspace are added, and they are never embedded (old index/sessions vectors are ignored). Use source: session for an explicit read.',
         recallTuning: 'Rank tuning',
         recallTuningSave: 'Save',
         recallHeat: 'Heat',
@@ -2298,10 +2298,10 @@ window.__ModuleLoader__.load({
        */
       const tuning = tuningDraft ?? indexData?.settings ?? { heat: 0.25, dedupe: 0, mmr: 0 }
 
-      const toggleSessionVectors = async checked => {
-        const next = checked ? ['journal', 'log', 'session'] : ['journal', 'log']
-        const saved = await call('recall.save', { recall: { vectorSources: next } }, { timeout: 600000 })
+      const toggleSessions = async checked => {
+        const saved = await call('recall.save', { recall: { sessions: checked } })
         if (saved === undefined) return
+        setIndexData(saved)
         setIndexVersion(current => current + 1)
       }
 
@@ -3277,11 +3277,11 @@ window.__ModuleLoader__.load({
             h(
                 Switch,
                 {
-                  checked: (indexData?.settings?.vectorSources ?? ['journal', 'log']).includes('session'),
-                  label: t('recallSessionVectors'),
-                  hint: t('recallSessionVectorsHint'),
+                  checked: indexData?.settings?.sessions === true,
+                  label: t('recallSessionOriginals'),
+                  hint: t('recallSessionOriginalsHint'),
                   disabled: busy !== '',
-                  onChange: checked => void toggleSessionVectors(checked),
+                  onChange: checked => void toggleSessions(checked),
                 },
               ),
               h(

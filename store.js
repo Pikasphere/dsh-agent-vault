@@ -217,7 +217,9 @@ export function createStore(options = {}) {
 
   /** Which layers the vector index covers; conversations are opt-in. */
   function vectorSourcesOf(value) {
-    const allowed = ['journal', 'log', 'session']
+    // Session originals are no longer embedded (RAG isolation, 2026-12-02);
+    // an old settings.json that still names 'session' normalizes here.
+    const allowed = ['journal', 'log']
     const list = Array.isArray(value) ? [...new Set(value.filter(src => allowed.includes(src)))] : []
     return list.length === 0 ? ['journal', 'log'] : list
   }
@@ -242,6 +244,8 @@ export function createStore(options = {}) {
       heat: clampWeight(recallRaw.heat, 0.25) > 0.5 ? 0.5 : clampWeight(recallRaw.heat, 0.25),
       dedupe: clampWeight(recallRaw.dedupe, 0),
       mmr: clampWeight(recallRaw.mmr, 0),
+      // Conversation originals in the *mixed* search: opt-in, default off.
+      sessions: recallRaw.sessions === true,
     }
     return {
       version: 1,
@@ -258,8 +262,8 @@ export function createStore(options = {}) {
     }
   }
 
-  function resolveKnowledgeRoot() {
-    const configured = settings().knowledgeDir.trim()
+  function resolveKnowledgeRoot(current = settings()) {
+    const configured = current.knowledgeDir.trim()
     return configured === '' ? fallbackKnowledge : path.resolve(expandHome(configured))
   }
 
@@ -426,16 +430,22 @@ export function createStore(options = {}) {
     return dir
   }
 
-  function entries() {
-    const dir = knowledgeRoot()
+  /**
+   * Parse every entry file in `dir`. `entries()` resolves the root itself;
+   * `state()` already holds the settings snapshot and passes the directory in,
+   * so the whole knowledge base is parsed once per state() instead of once per
+   * vault (62 vaults × 326 files was the 315 ms in docs/PERF.md).
+   */
+  function readEntries(dir) {
     let names = []
     try {
-      names = fs.readdirSync(dir).filter(name => name.endsWith('.md'))
+      names = fs.readdirSync(dir)
     } catch {
       return []
     }
     const list = []
     for (const name of names) {
+      if (!name.endsWith('.md')) continue
       const entryId = name.slice(0, -3)
       if (!ENTRY_ID.test(entryId)) continue
       try {
@@ -448,6 +458,20 @@ export function createStore(options = {}) {
     return list
   }
 
+  function entries() {
+    return readEntries(knowledgeRoot())
+  }
+
+  /** agentId -> number of entries contributed by that agent. */
+  function countByAgent(list) {
+    const counts = new Map()
+    for (const entry of list) {
+      if (entry.agent === '') continue
+      counts.set(entry.agent, (counts.get(entry.agent) ?? 0) + 1)
+    }
+    return counts
+  }
+
   function knowledgeCount(id) {
     try {
       return entries().filter(entry => entry.agent === id).length
@@ -456,7 +480,7 @@ export function createStore(options = {}) {
     }
   }
 
-  function view(agent) {
+  function view(agent, knowledgeCountValue) {
     const memory = readMemory(agent.id)
     return {
       id: agent.id,
@@ -467,22 +491,27 @@ export function createStore(options = {}) {
       memory: memory,
       memoryChars: memory.trim().length,
       memoryUpdatedAt: agent.memoryUpdatedAt ?? '',
-      knowledgeCount: knowledgeCount(agent.id),
+      knowledgeCount: knowledgeCountValue === undefined ? knowledgeCount(agent.id) : knowledgeCountValue,
     }
   }
 
   function state() {
     const current = settings()
-    const vaults = registry().map(view)
+    const dir = resolveKnowledgeRoot(current)
+    ensureShared(dir)
+    const all = readEntries(dir)
+    const counts = countByAgent(all)
+    const vaults = registry().map(agent => view(agent, counts.get(agent.id) ?? 0))
     const active = vaults.find(item => item.id === current.activeVault)
+    const rows = listBindings()
     return {
       root: root,
-      knowledgeDir: knowledgeRoot(),
+      knowledgeDir: dir,
       knowledgeDirConfigured: current.knowledgeDir,
       memoryLimit: memoryLimit,
       entryLimit: entryLimit,
       knowledgeShared: true,
-      knowledgeCount: entries().length,
+      knowledgeCount: all.length,
       activeVault: active === undefined ? '' : active.id,
       hideBoundSessions: current.hideBoundSessions,
       transcripts: current.transcripts,
@@ -490,8 +519,8 @@ export function createStore(options = {}) {
       transcriptExclude: current.transcriptExclude,
       sleep: current.sleep,
       recall: current.recall,
-      bindings: listBindings({ limit: 50 }),
-      bindingCount: listBindings().length,
+      bindings: rows.slice(-50),
+      bindingCount: rows.length,
       vaults: vaults,
     }
   }
@@ -630,6 +659,7 @@ export function createStore(options = {}) {
       }
       if (patch.recall.dedupe !== undefined) merged.dedupe = clampWeight(patch.recall.dedupe, merged.dedupe)
       if (patch.recall.mmr !== undefined) merged.mmr = clampWeight(patch.recall.mmr, merged.mmr)
+      if (typeof patch.recall.sessions === 'boolean') merged.sessions = patch.recall.sessions
       next.recall = merged
     }
     if (next.activeVault !== '' && !registry().some(item => item.id === next.activeVault)) {

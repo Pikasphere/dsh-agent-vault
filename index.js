@@ -457,8 +457,8 @@ function buildPrompt(store, sessionId) {
     `- Knowledge directory: ${store.knowledgeRoot()}`,
     '- Two more surfaces exist: `agent_room` for discussion rooms (a shared transcript several agents post into, each message attributed to its agent) and `agent_journal` for your private journal (detailed, diary-like, readable and writable by this agent only). Use the room when the user asks you to discuss something with other agents, and keep the journal for detail the short memory cannot hold.',
     '- You cannot read the memory yourself. The user decides when a memory is loaded into a session; when one is loaded it appears below as `<agent_memory>`.',
-    '- `agent_recall` searches the material above (journal, memory log, knowledge, and the conversations this agent owned); `agent_alias` maintains the alias table it folds into queries, for names people say but never write.',
-    '- Earlier turns of this conversation may have been folded away to keep the context small. The folded text is archived and searchable: when you need a detail from the beginning, call `agent_recall` with `source: \'session\'` (or `journal`) instead of guessing.',
+    '- `agent_recall` searches the material above (journal, memory log, knowledge); conversation originals stay out of the default search, so an older project\'s transcript cannot leak into this one. `agent_alias` maintains the alias table it folds into queries, for names people say but never write.',
+    '- Earlier turns of this conversation may have been folded away to keep the context small. The folded text is archived and searchable: call `agent_recall` with `source: \'session\'` to read this conversation\'s own transcript (same workspace only), or `source: \'journal\'` instead of guessing.',
   ]
   // This section is rebuilt at every model step (`systemPrompt.assemble()`
   // runs once per pre-step), so it must not call `store.state()`: that re-reads
@@ -749,6 +749,8 @@ function registerTools(ctx, store, rooms, journals, recall, team, dispatch) {
         name: 'agent_recall',
         description:
           'Search this conversation\'s agent material by keyword: its own journal notes, its memory audit log, and the shared knowledge base. ' +
+          'Conversation originals are NOT mixed in by default (a conversation from an older project would leak into the current one); ' +
+          'pass source: \'session\' to read this conversation\'s own transcript, which is scoped to the same workspace. ' +
           'Use it when the short memory or a knowledge search did not turn up something you remember writing down. ' +
           'Checkpoints are never returned: they are authoritative state injected whole, not recallable material. ' +
           'A `session` result carries `hit` (seq, role, at, text): the single message the match came from. ' +
@@ -765,7 +767,7 @@ function registerTools(ctx, store, rooms, journals, recall, team, dispatch) {
               type: 'string',
               enum: ['journal', 'log', 'knowledge', 'session'],
               description:
-                'Restrict to one source: own journal, own memory log, shared knowledge, conversation transcripts.',
+                'Restrict to one source: own journal, own memory log, shared knowledge, conversation transcripts (explicit; own sessions in the current workspace only).',
             },
             since: { type: 'string', description: 'ISO date; only entries dated on or after it.' },
             expand: {

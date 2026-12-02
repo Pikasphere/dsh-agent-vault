@@ -122,6 +122,16 @@
 - **打码**：`sk-` 密钥、`Bearer <token>`、`api_key=`/`token=` 赋值、`ghp_`/`github_pat_` → `<redacted>`。只做正则替换，不保证穷尽，故仍把「对话入索引」做成显式开关。
 - **缓存**：以 `(size, mtimeMs)` 判脏；会话仍是追加写，所以几乎只有活跃会话会重建。
 
+#### 2026-12-02：会话原文默认不进混合检索（行为变更）
+
+一个智能体先后参与多个项目时，旧项目会话会混进当前项目的召回。现行规则：
+
+- 默认 `source:''` 的混合检索只覆盖 journal / 记忆日志 / 知识库；`recall.sessions`（默认 `false`）显式开启后才加入会话原文，且只加入**本人 + 与当前会话同一 cwd/workspace** 的会话；无当前会话或 cwd 缺失一律不加。
+- `source:'session'` 保留为定向读取：带 `sessionId` 时只读该条（必须属于本人，否则 `not-owned`）；不带 id 时要求有当前会话并按 workspace 过滤。
+- 归属依据是会话头的 `cwd`：团队项目只存 lead/members，attempt 的 `sessionId` 只覆盖被派发的成员会话，`archives.json` 有 cwd 无 project id——只有 cwd 对每个会话都存在。
+- 会话不做向量化：`vectorSources` 只接受 journal/log，`index/sessions/**` 旧文件不再读取、不迁移。
+- 结果行（若开启）带 `sessionId` 与 `ownerBasis`（`workspace` / `explicit-session`），响应的 `sessionScope` 报告 `enabled/basis/workspace/reason`，面板据此显示开关与排除原因。
+
 ## 6. 检索层（`rank.js`）
 
 新模块，纯函数、无 IO，供 `agent_recall`、`agent_journal search`、`agent_knowledge_search` 共用。
