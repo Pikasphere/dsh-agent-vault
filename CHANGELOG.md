@@ -1,3 +1,25 @@
+## 2.4.0 — 2026-12-21
+
+移除插件自带的提前压缩（睡眠）、尾部折叠与账本；上下文压缩交回 DSH 原生自动压缩。
+
+### 移除
+
+- **删除 `sleep.js` 与 `test-sleep.mjs`**：不再在回合结束或空闲时提前调用宿主的 `compaction` 服务，不再做尾部折叠、shelve 归档、每轮折叠、轮询 sweep、`sleep.probe` 与折叠桩注入。
+- **设置与 API（行为变更）**：`settings.save` 不再接受 `sleep`；`/state` 不再返回 `sleep`；`session.context` 不再返回 `folds`（仍返回只读会话 ledger）；`store.settings()` 不再包含 `sleep`。旧 `settings.json` 中的 `sleep` 键静默忽略，不迁移、不报错。
+- **面板**：删除设置页「自动压缩与持续折叠」卡片（应急阈值、持续目标、每片大小、最低收益、每轮折叠、立即检查、统计与告警）以及会话「账本」视图；会话「检索」等其他视图保留。
+- **打包与文档**：`package.json` 的 `files` 去掉 `sleep.js`、`test` 去掉 `test-sleep.mjs`；`scripts/perf-layers.mjs` 去掉 sleep 段与默认 sections；README、`docs/PERF.md`、`docs/agent-teams.md` 同步。
+
+### 记忆写入与兼容
+
+- **记忆写入不依赖压缩**：`agent_memory_save`（`store.writeMemory`）、`agent_journal`（`journal.js`）、`agent_knowledge_write`（`store.saveKnowledge`）及对应的 HTTP ops 均保持不变；没有任何事件监听器在压缩时写记忆。
+- 唯一随压缩消失的写入是 shelve 归档（把折叠切片写进 journal note）。旧条目仍在 journal 可读；recall 默认排除 `archive` 条目，`includeArchives:true` 可召回；原会话原文仍保留在宿主会话日志里，无需迁移。
+- 旧 `index/compaction.jsonl`、`index/sleep.json`、journal 折叠条目、checkpoint 与旧会话中的折叠提示保留，读取不会失败；recall/transcripts 仅保留旧折叠标记过滤与宿主 `compaction/*` 事件的只读 ledger 解析，不再产生新折叠。
+- DSH 原生自动压缩（`compaction-basic`）不受影响，仍按宿主策略与阈值运行。
+
+### 测试
+
+- `npm test` 17 个套件全绿（`test-sleep.mjs` 已随功能删除）；移除后 `/tmp` 探针覆盖写记忆/日志/知识、召回、重建索引与旧数据读取共 20 项全部通过。
+
 ## 2.3.0 — 2026-12-02
 
 会话原文默认退出 RAG 混合检索（行为变更），并修掉每步注入与面板状态两个性能热点。
