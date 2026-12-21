@@ -11,7 +11,7 @@
 - 数据快照（`~/.dsh/agent-memory`，2026-12-02）：
   - memory root 115 MB（238 文件）＝ `journal/` 58 MB + `index/` 31 MB + `models/` 23 MB + memory/agents 等
   - 知识库 326 条 / 1.3 MB；会话日志 298 个 / 175 MB；62 个 agent、64 条 binding
-  - `index/compaction.jsonl` 在 11-29 轮转后为 1.8 MB（sleep 补丁生效）
+  - `index/compaction.jsonl` 在 11-29 轮转后为 1.8 MB（历史数据；提前压缩/睡眠功能已于 2026-12-21 移除，旧文件保留不迁移）
 - 复现：
 
 ```bash
@@ -28,7 +28,7 @@ node scripts/perf-layers.mjs --root /tmp/perf/mem --sessions ~/.dsh/sessions
 | **每步注入** | `agent-memory` prompt section 构建（绑定会话） | **319.7 ms p50** | **0.15 ms p50** | 每个模型步都重建一次（DSH `agent.ts` 的 `preStep()` → `systemPrompt.assemble()`），原先每次 `store.state()` |
 | | 同上（未绑定会话） | 301.7 ms | 0.06 ms | 同上 |
 | | prompt section 体积 | 3.2 KB（绑定）/ 4.3 KB（未绑定） | 不变 | 注入本身很小，问题在构建耗时 |
-| | `agent/pre-step` 钩子链（2 个，共 5 个 handler） | 0.02 ms | 0.02 ms | archive gate 读 archives.json，sleep 只排队 |
+| | `agent/pre-step` 钩子链（2 个，共 5 个 handler） | 0.02 ms | 0.02 ms | archive gate 读 archives.json |
 | | 工具 schema 体积（每请求） | 14.8 KB / 19 个工具 | 不变 | ≈ 4k tokens/请求，见 §5 移交 |
 | **宿主轮询** | `GET /state`（冷缓存） | 370–377 ms | 345 ms | 首次或缓存被写操作作废时 |
 | | `GET /state`（热缓存） | 370–377 ms | **0.85 ms** | 5 s 轮询的常态路径 |
@@ -45,8 +45,6 @@ node scripts/perf-layers.mjs --root /tmp/perf/mem --sessions ~/.dsh/sessions
 | | embedder 加载（`embed.js`） | `load()` 64 ms，8 条文本 embed 10 ms（≈1.3 ms/条） | 不变 | 模型 23 MB / 512 维；不是预热大头 |
 | | 后台预热（apply 后 4 s 触发 `recall.prepare()`） | 1.8–3.0 s CPU 突发 | 1.5–2.1 s | 其中模型只占 ~64 ms，其余是索引同步，见 §5 |
 | | 模型缺失时 | `prepare()` 立即返回 `model-missing`，search 走纯词法 | 不变 | 不会卡住启动 |
-| **sleep** | `state()` / `history(5)` | 0.45 / 0.33 ms | 不变 | Batch-3 已改为尾部读 |
-| | 一次 shelve fold | 2.3 ms | 2.3 ms | 2 片、29 KB 归档 |
 | **access** | `flush()`（脏时，每 2 s 最多一次） | 1.05 ms | 不变 | 不是热点 |
 | **数据** | journal / index / models / sessions | 58 / 31 / 23 / 175 MB | 不变 | 见 §5：journal 无上限增长会拖慢 recall |
 
@@ -74,13 +72,6 @@ node scripts/perf-layers.mjs --root /tmp/perf/mem --sessions ~/.dsh/sessions
 - `apply()` 只有 ~50 ms（createRecall/createTeam 是主要项），不是"启动慢"的主因。
 - 真正的启动噪音是 apply 后 4 s 触发的 `recall.prepare()`：`warm()` 只加载模型（~150 ms），**`syncVectors(true)` 才是大头**——全量哈希 58 MB journal + 实体抽取正则 + journal 全量解析，1.5–3 s 的 CPU 突发。这一步是防"首次召回慢"的预热，但在首回合附近执行会抢主线程。
 
-### 2.5 sleep 触发实际成本
-
-- 三个触发（`agent/pre-step`、`agent/status=idle`、`session/event=turn/end`）在 Batch-3 之后**只排队、不折叠**：同一 session 共用一个去抖 timer（500 ms 下限），突发只跑一趟；`dispose` 清理。
-- 一趟 `maybeCompact` 的空转成本（低于阈值/无会话）：**0.08–0.11 ms**（首次 1.1 ms，含建目录）；真正折叠一次 2.3 ms / 归档 29 KB。`sleep.settings()` 0.011 ms/次。
-- 条件：`sleep.enabled` 且（`foldEveryTurn` 或 `tokens > keepUnder` 或 `tokens >= triggerTokens`）；否则记一条去重后的 skip。60 s sweep 对活跃会话各调一次，成本同上。
-- prompt 注入与 sleep 无关：sleep 从不往 prompt 里写东西。
-
 ## 3. Top 3 热点（按对用户可感延迟的影响）
 
 1. **每步 prompt 构建（320 ms/步 → 0.15 ms/步，已修）**
@@ -104,10 +95,10 @@ node scripts/perf-layers.mjs --root /tmp/perf/mem --sessions ~/.dsh/sessions
 |---|---|---|
 | `index.js` | `buildPrompt()` 不再 `store.state()`，改为 `bindingOf` + `settings` + `resolveVault` + `readMemory` | prompt 构建 320 → 0.15 ms/步；结构/文案/转义/截断逻辑不变（绑定会话含 memory 与 fence 已用脚本校验） |
 | `index.js` | 新增 `withStateCache()`：30 s TTL + 8 个 mutator 写后作废；`apply()` 用它包住 `createStore()` | `/state` 热 345 → 0.85 ms；`/op(state)` 668 → 1.6 ms；recall 热搜索 372 → 64 ms；prepare 2044 → 1547 ms |
-| `scripts/perf-layers.mjs` | 新增分层测量脚本（data/startup/prompt/hooks/sleep/recall/client，`--json`） | 可复现本文全部数字 |
+| `scripts/perf-layers.mjs` | 新增分层测量脚本（data/startup/prompt/hooks/recall/client，`--json`） | 可复现本文全部数字 |
 | `docs/PERF.md` | 本文 | — |
 
-未改 `sleep.js` / `access.js`：实测已不是热点（sleep.state 0.45 ms、fold 2.3 ms；access flush 1 ms/2 s）。未改 `recall.js`/`vectors.js`/`transcripts.js`（3r9o 负责）与 `client.js`（a7ab 负责）。
+`sleep.js` 与提前压缩/睡眠功能已于 2026-12-21 整块移除（历史性能数据见上文表格的 11-29 快照）。未改 `access.js`：实测已不是热点（access flush 1 ms/2 s）。未改 `recall.js`/`vectors.js`/`transcripts.js`（3r9o 负责）与 `client.js`（a7ab 负责）。
 
 ## 5. 移交清单（不在本任务可改范围）
 

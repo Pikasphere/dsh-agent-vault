@@ -189,32 +189,6 @@ export function createStore(options = {}) {
 
   const migrated = new Set()
 
-  /** Early-compaction settings; disabled until the user opts in. */
-  function sleepSettings(raw) {
-    const value = raw !== null && typeof raw === 'object' ? raw : {}
-    const trigger = Number(value.triggerTokens)
-    const cooldown = Number(value.cooldownMs)
-    const chunk = Number(value.chunkTokens)
-    const keep = Number(value.keepRecent)
-    const under = Number(value.keepUnder)
-    const minFold = Number(value.minFoldTokens)
-    return {
-      enabled: value.enabled === true,
-      triggerTokens: Number.isFinite(trigger) && trigger > 0 ? Math.trunc(trigger) : 400000,
-      chunkTokens: Number.isFinite(chunk) && chunk >= 2000 ? Math.trunc(chunk) : 20000,
-      keepRecent: Number.isFinite(keep) && keep >= 2 ? Math.trunc(keep) : 8,
-      foldEveryTurn: value.foldEveryTurn === true,
-      keepUnder: Number.isFinite(under) && under > 0 ? Math.trunc(under) : 0,
-      minFoldTokens: Number.isFinite(minFold) && minFold > 0 ? Math.trunc(minFold) : 5000,
-      mode: value.mode === 'shelve' ? 'shelve' : 'host',
-      stubStyle: ['full', 'compact', 'digest', 'silent'].includes(value.stubStyle) ? value.stubStyle : 'digest',
-      maxSlices: Number.isFinite(Number(value.maxSlices)) && Number(value.maxSlices) >= 1 ? Math.min(Math.trunc(Number(value.maxSlices)), 8) : 3,
-      bigChunkTokens: Number.isFinite(Number(value.bigChunkTokens)) && Number(value.bigChunkTokens) >= 5000 ? Math.trunc(Number(value.bigChunkTokens)) : 200000,
-      fallbackShelve: value.fallbackShelve !== false,
-      cooldownMs: Number.isFinite(cooldown) && cooldown >= 0 ? Math.trunc(cooldown) : 600000,
-    }
-  }
-
   /** Which layers the vector index covers; conversations are opt-in. */
   function vectorSourcesOf(value) {
     // Session originals are no longer embedded (RAG isolation, 2026-12-02);
@@ -257,7 +231,6 @@ export function createStore(options = {}) {
       transcriptExclude: Array.isArray(raw.transcriptExclude)
         ? raw.transcriptExclude.filter(item => typeof item === 'string' && item !== '')
         : [],
-      sleep: sleepSettings(raw.sleep),
       recall,
     }
   }
@@ -517,7 +490,6 @@ export function createStore(options = {}) {
       transcripts: current.transcripts,
       sessionsRoot: current.sessionsRoot,
       transcriptExclude: current.transcriptExclude,
-      sleep: current.sleep,
       recall: current.recall,
       bindings: rows.slice(-50),
       bindingCount: rows.length,
@@ -614,30 +586,6 @@ export function createStore(options = {}) {
       next.transcriptExclude = [...new Set(patch.transcriptExclude.filter(item => typeof item === 'string' && item !== ''))].slice(0, 500)
     }
     if (typeof patch.sessionsRoot === 'string') next.sessionsRoot = patch.sessionsRoot.trim()
-    if (patch.sleep !== null && typeof patch.sleep === 'object') {
-      const merged = { ...next.sleep }
-      if (typeof patch.sleep.enabled === 'boolean') merged.enabled = patch.sleep.enabled
-      const trigger = Number(patch.sleep.triggerTokens)
-      if (Number.isFinite(trigger) && trigger > 0) merged.triggerTokens = Math.trunc(trigger)
-      const chunk = Number(patch.sleep.chunkTokens)
-      if (Number.isFinite(chunk) && chunk >= 2000) merged.chunkTokens = Math.trunc(chunk)
-      const keep = Number(patch.sleep.keepRecent)
-      if (Number.isFinite(keep) && keep >= 2) merged.keepRecent = Math.trunc(keep)
-      if (typeof patch.sleep.foldEveryTurn === 'boolean') merged.foldEveryTurn = patch.sleep.foldEveryTurn
-      const under = Number(patch.sleep.keepUnder)
-      if (Number.isFinite(under) && under >= 20000) merged.keepUnder = Math.trunc(under)
-      if (under === 0) merged.keepUnder = 0
-      const minFold = Number(patch.sleep.minFoldTokens)
-      if (Number.isFinite(minFold) && minFold > 0) merged.minFoldTokens = Math.trunc(minFold)
-      if (patch.sleep.mode === 'host' || patch.sleep.mode === 'shelve') merged.mode = patch.sleep.mode
-      if (['full', 'compact', 'digest', 'silent'].includes(patch.sleep.stubStyle)) merged.stubStyle = patch.sleep.stubStyle
-      const slices = Number(patch.sleep.maxSlices)
-      if (Number.isFinite(slices) && slices >= 1) merged.maxSlices = Math.min(Math.trunc(slices), 8)
-      if (typeof patch.sleep.fallbackShelve === 'boolean') merged.fallbackShelve = patch.sleep.fallbackShelve
-      const cooldown = Number(patch.sleep.cooldownMs)
-      if (Number.isFinite(cooldown) && cooldown >= 0) merged.cooldownMs = Math.trunc(cooldown)
-      next.sleep = merged
-    }
     if (patch.recall && typeof patch.recall === 'object') {
       const merged = { ...next.recall }
       if (patch.recall.mode === 'hybrid' || patch.recall.mode === 'lexical') merged.mode = patch.recall.mode

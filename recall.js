@@ -462,10 +462,10 @@ export function createRecall(options = {}) {
         title: String(entry.title ?? ''),
         text: String(entry.text ?? ''),
         tags: [],
-        // Folded archives are the long tail of a session: keep them lexically
-        // searchable but out of the vector layer, or one long conversation adds
-        // megabytes of chunks to every index rebuild.
-        // Older folds recorded only `meta.span`; newer ones also set `archive`.
+        // `archive`/`span` mark legacy folded notes from the removed early
+        // compaction; keep them lexically searchable but out of the vector
+        // layer, or one long conversation adds megabytes of chunks to every
+        // rebuild. Older records carry only `meta.span`, later ones `archive`.
         archive: entry.meta?.archive === true || entry.meta?.span !== undefined,
         sessionId: String(entry.meta?.sessionId ?? ''),
       }),

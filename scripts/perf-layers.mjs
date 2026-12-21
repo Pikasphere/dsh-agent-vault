@@ -9,7 +9,7 @@
  *
  *   node scripts/perf-layers.mjs --root /tmp/perf/mem --sessions ~/.dsh/sessions
  *
- * Sections: data | startup | prompt | hooks | sleep | recall | client
+ * Sections: data | startup | prompt | hooks | recall | client
  * (default: all). `--json` prints one machine-readable object at the end.
  */
 import fs from 'node:fs'
@@ -37,7 +37,7 @@ const kbDir = (() => {
     return ''
   }
 })()
-const only = flag('sections', 'data,startup,prompt,hooks,sleep,recall,client')
+const only = flag('sections', 'data,startup,prompt,hooks,recall,client')
   .split(',')
   .map(item => item.trim())
   .filter(Boolean)
@@ -296,49 +296,6 @@ async function main() {
     }
   }
 
-  if (wanted('sleep')) {
-    const { createStore } = await load('store.js')
-    const { createJournals } = await load('journal.js')
-    const { createSleep } = await load('sleep.js')
-    const store = createStore({ rootDir: root })
-    const journals = createJournals({ rootDir: root })
-    const sleep = createSleep({ ctx: { get: () => undefined, on: () => () => {}, effect: fn => fn() }, store, journals, measureTokens: () => 0 })
-    console.log('\n# sleep accounting')
-    row('sleep.state()', `${ms(series(() => sleep.state(), 5).p50)} ms p50`)
-    row('sleep.history(5)', `${ms(series(() => sleep.history(5), 5).p50)} ms p50`)
-    report.sleep = { state: series(() => sleep.state(), 5), history: series(() => sleep.history(5), 5) }
-
-    // One real fold: a synthetic 40k-char surface, the same shape the tests use.
-    const foldRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'perf-fold-'))
-    const foldJournals = createJournals({ rootDir: foldRoot })
-    const foldStore = createStore({ rootDir: foldRoot })
-    foldStore.createAgent({ name: 'Perf Agent' })
-    foldStore.writeMemory({ id: foldStore.state().vaults[0].id, content: 'x'.repeat(100) })
-    const nodes = []
-    const events = new Map()
-    for (let index = 1; index <= 80; index += 1) {
-      nodes.push(index)
-      events.set(index, { type: index % 5 === 0 ? 'tool/result' : 'user/message', data: { content: [{ type: 'text', text: `line ${index} ` + 'y'.repeat(500) }] } })
-    }
-    const session = {
-      surface: { nodes },
-      eventAt: seq => events.get(seq),
-      append: () => ({ ok: true }),
-      requestHeader: () => ({ config: {} }),
-    }
-    const foldSleep = createSleep({
-      ctx: { get: name => (name === 'sessions' ? { get: () => session } : undefined) },
-      store: { root: foldRoot, settings: () => ({ sleep: { enabled: true, triggerTokens: 100, cooldownMs: 0, mode: 'shelve', minSavedTokens: 0, minFoldTokens: 100, keepUnder: 100, keepRecent: 8, maxSlices: 1 } }), bindingOf: () => 'agent-a' },
-      journals: foldJournals,
-      measureTokens: () => 24000,
-    })
-    const folded = await timedAsync(() => foldSleep.maybeCompact({ id: 'session-fold' }))
-    const written = foldJournals.notes('agent-a')
-    row('one shelve fold', `${ms(folded.ms)} ms`, `${written.length} note(s), ${fmt(written.reduce((sum, note) => sum + note.text.length, 0))} archived`)
-    report.fold = { ms: ms(folded.ms), notes: written.length, archivedBytes: written.reduce((sum, note) => sum + note.text.length, 0) }
-    fs.rmSync(foldRoot, { recursive: true, force: true })
-  }
-
   if (wanted('recall')) {
     const { createStore } = await load('store.js')
     const { createJournals } = await load('journal.js')
@@ -358,11 +315,11 @@ async function main() {
       const recallStore = cached ? withStateCache(createStore({ rootDir: root })) : createStore({ rootDir: root })
       const recall = createRecall({ rootDir: root, store: recallStore, journals, transcripts, sessionsRoot })
       const prepared = await timedAsync(() => recall.prepare())
-      const first = await timedAsync(() => recall.search({ id: agent, query: 'agent-vault 性能 睡眠 归档', limit: 8 }))
+      const first = await timedAsync(() => recall.search({ id: agent, query: 'agent-vault 性能 归档', limit: 8 }))
       const warm = []
       for (let index = 0; index < 5; index += 1) {
         const started = process.hrtime.bigint()
-        await recall.search({ id: agent, query: 'agent-vault 性能 睡眠 归档', limit: 8 })
+        await recall.search({ id: agent, query: 'agent-vault 性能 归档', limit: 8 })
         warm.push(Number(process.hrtime.bigint() - started) / 1e6)
       }
       warm.sort((left, right) => left - right)

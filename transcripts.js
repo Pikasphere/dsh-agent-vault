@@ -505,9 +505,10 @@ export function createTranscripts({
    * whole point of keeping the log is being able to search it later.
    */
   // Injected context is not conversation: the runtime snapshot, the folded-span
-  // notices, the pointer stubs our own folds leave behind, and the memory block
-  // all arrive as user messages. Indexing them teaches recall to match on
-  // boilerplate that says nothing about what was actually discussed.
+  // notices and pointer stubs left by the removed early-compaction feature (kept
+  // here only so legacy sessions still read cleanly), and the memory block all
+  // arrive as user messages. Indexing them teaches recall to match on boilerplate
+  // that says nothing about what was actually discussed.
   const NOISE = [
     'Current runtime context',
     'Time sampled while preparing turn',

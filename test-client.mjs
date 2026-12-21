@@ -160,7 +160,7 @@ for (const key of ['chooseAgents', 'noRoomMembers']) {
   const definitions = source.match(new RegExp(`^\\s{8}${key}:`, 'gm')) ?? []
   assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
 }
-assert.ok(keys.size >= 299, `expected at least 299 locale keys after the team session-archive keys, found ${keys.size}`)
+assert.ok(keys.size >= 282, `expected at least 282 locale keys after removing the sleep card, found ${keys.size}`)
 
 // 10. The member dialog must diff against the snapshot taken when it opened,
 // not the live room.members: a member who joins elsewhere while the dialog is
@@ -470,6 +470,18 @@ for (const key of ['teamNoFreeAgents']) {
   assert.equal(definitions.length, 2, `${key} must exist in both zh and en dictionaries`)
 }
 
+// 14. The plugin's own compaction card and session ledger view were removed:
+// the native host handles compaction and the remaining session search view
+// stays registered. Guard against the dead UI sneaking back in.
+assert.doesNotMatch(raw, /data\.sleep/, 'settings must not read data.sleep')
+assert.doesNotMatch(raw, /sleep\.probe/, 'the probe button must be gone')
+assert.doesNotMatch(raw, /saveSleep|saveFoldEveryTurn/, 'sleep save handlers must be gone')
+assert.doesNotMatch(raw, /sleep(?:[A-Z][A-Za-z0-9]*)?:\s/, 'sleep locale keys must be gone from both dictionaries')
+assert.doesNotMatch(raw, /vault-ledger|SessionLedger|sessionLedger/, 'the ledger view and component must be gone')
+assert.doesNotMatch(raw, /session\.context/, 'the ledger-only session.context call must be gone')
+assert.match(raw, /name: 'conversation\.view', id: 'vault-search'/, 'the session search view must stay registered')
+assert.doesNotMatch(source, /\bsleep\b/i, 'client.js must not mention sleep outside comments')
+
 console.log(`client guard: ${keys.size} locale keys, no window.confirm()`)
 console.log('room scroll: open/append decision, follow threshold, poll dedupe covered')
 console.log('rooms entry + team lead: navRooms/roomLead keys, agent-rooms slot, roomLeadOf covered')
@@ -479,4 +491,5 @@ console.log('batch-4: member base snapshot, labelSep, cssSessionId, focus restor
 console.log('sidebar scroll: stable anchor, both list offsets captured and restored')
 console.log('team sidebar: session archive menus, compact tri-state, project focus covered')
 console.log('team members: other-team/archived eligibility, roster candidates, empty hint covered')
+console.log('removed UI: sleep settings, sleep.probe, vault-ledger, SessionLedger, session.context gone')
 console.log('ALL CLIENT TESTS PASSED')

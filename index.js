@@ -28,7 +28,6 @@ import { createRooms } from './rooms.js'
 import { createTeam } from './team/store.js'
 import { createTeamDispatch } from './team/dispatch.js'
 import { createRoomDispatch } from './team/room-dispatch.js'
-import { createSleep } from './sleep.js'
 import { createArchives, ARCHIVE_LEVELS } from './archive.js'
 import { createRecall, DEFAULT_MODEL } from './recall.js'
 import { fetchModel } from './scripts/fetch-model.mjs'
@@ -61,7 +60,7 @@ function modelJobStatus() {
 
 /**
  * In-process guard for the expensive panel operations (reindex, model
- * download/prepare, a full sleep probe). The HTTP surface is authenticated but
+ * download/prepare). The HTTP surface is authenticated but
  * a page or a retry can still fire the same long-running op twice; the second
  * caller gets `busy` instead of a second full pass over every session.
  */
@@ -218,13 +217,6 @@ export function apply(ctx, config = {}) {
     sessionsRoot: recallSettings.sessionsRoot,
   })
   const archives = createArchives({ rootDir: store.root })
-  const sleep = createSleep({
-    ctx,
-    store,
-    journals,
-    measureTokens: sessionId => measureTokens(ctx, sessionId),
-    recordError,
-  })
   const reveal = typeof config.reveal === 'function' ? config.reveal : createReveal()
 
   let team
@@ -299,13 +291,11 @@ export function apply(ctx, config = {}) {
     })
   }
 
-  let disposeSleep
   try {
     registerPrompt(ctx, store)
     registerTools(ctx, store, rooms, journals, recall, team, dispatch)
     registerArchiveGate(ctx, store, archives)
-    disposeSleep = sleep.attach()
-    registerApi(ctx, store, rooms, journals, archives, recall, reveal, sleep, team, dispatch, roomDispatch)
+    registerApi(ctx, store, rooms, journals, archives, recall, reveal, team, dispatch, roomDispatch)
   } catch (error) {
     recordError(store, 'apply', error)
   }
@@ -328,18 +318,13 @@ export function apply(ctx, config = {}) {
   if (typeof warmTimer.unref === 'function') warmTimer.unref()
 
   // B-06: every timer and listener this instance owns must die with it. A
-  // hot-reloaded plugin otherwise leaves the old 60 s sleep interval, a queued
-  // warm-up and a dispatching queue running against the same memory root. The
+  // hot-reloaded plugin otherwise leaves a queued warm-up and a dispatching
+  // queue running against the same memory root. The
   // cleanup is idempotent because `dispose` and effect-disposal may both fire.
   let disposed = false
   const disposeAll = () => {
     if (disposed) return
     disposed = true
-    try {
-      if (typeof disposeSleep === 'function') disposeSleep()
-    } catch (error) {
-      recordError(store, 'dispose/sleep', error)
-    }
     try {
       if (warmTimer !== undefined) clearTimeout(warmTimer)
     } catch {
@@ -1296,91 +1281,6 @@ function registerTeamTools(register, store, team, dispatch, rooms) {
 
 // ── token measurement ───────────────────────────────────────────────────────
 
-/**
- * Token-meter tracing, off unless `DSH_VAULT_TRACE=1`.
- *
- * It used to run on every measurement and fall back to the process cwd, which
- * parked a `vault-measure.log` inside the plugin directory (216 lines in a day)
- * — a debug aid nobody asked for, written on the hot path.
- */
-function measureTrace(step, extra) {
-  if (process.env.DSH_VAULT_TRACE !== '1') return
-  try {
-    const dir = process.env.TEMP ?? process.env.TMP ?? ''
-    if (dir === '') return
-    fs.appendFileSync(path.join(dir, 'vault-measure.log'), `${new Date().toISOString()} ${step} ${JSON.stringify(extra)}\n`)
-  } catch {
-    /* tracing must never break the caller */
-  }
-}
-
-function measureTokens(ctx, sessionId) {
-  try {
-    const sessions = ctx.get('sessions')
-    if (sessions === undefined || sessions === null || typeof sessions.get !== 'function') return 0
-    const session = sessions.get(sessionId)
-    if (session === undefined || session === null) {
-      measureTrace('no-session', { sessionId })
-      return 0
-    }
-    // The meter is optional in a plugin context (it may simply not be visible
-    // here), and it can also legitimately answer 0 before the first request.
-    // Falling back to pricing the model-visible messages keeps every caller
-    // (the sleep sweep) working instead of silently
-    // reading "context is empty forever".
-    try {
-      const meter = ctx.get('tokenMeter')
-      if (meter !== undefined && meter !== null && typeof meter.measure === 'function') {
-        const measurement = meter.measure(session)
-        const measured = Number(measurement?.totalTokens) || 0
-        measureTrace('meter', { sessionId, measured, raw: typeof measurement?.totalTokens })
-        if (measured > 0) return measured
-      }
-    } catch {
-      /* fall through to the local estimate */
-    }
-    let chars = 0
-    if (typeof session.deriveMessages === 'function') {
-      try {
-        for (const message of session.deriveMessages()) {
-          try {
-            chars += JSON.stringify(message).length
-          } catch {
-            /* an unserializable block is not worth failing the measurement */
-          }
-        }
-      } catch {
-        chars = 0
-      }
-    }
-    // The log-based estimate doubles as a cross-check: deriveMessages can be
-    // empty on a session restored without projections while the surface still
-    // carries nodes.
-    if (chars === 0) {
-      try {
-        const nodes = session?.surface?.nodes
-        if (Array.isArray(nodes)) {
-          for (const seq of nodes) {
-            const event = typeof session.eventAt === 'function' ? session.eventAt(seq) : undefined
-            try {
-              chars += JSON.stringify(event?.data ?? '').length
-            } catch {
-              /* skip */
-            }
-          }
-        }
-      } catch {
-        /* skip */
-      }
-    }
-    measureTrace('estimate', { sessionId, chars, tokens: Math.round(chars / 3) })
-    return Math.round(chars / 3)
-  } catch (error) {
-    measureTrace('threw', { sessionId, error: String(error?.message ?? error).slice(0, 300) })
-    return 0
-  }
-}
-
 function sessionOf(ctx, sessionId) {
   try {
     const sessions = ctx.get('sessions')
@@ -1758,7 +1658,7 @@ function syncProjectRoom(rooms, project) {
   return project
 }
 
-async function handleOp(ctx, store, rooms, journals, archives, recall, reveal, sleep, op, args, team, dispatch, roomDispatch) {
+async function handleOp(ctx, store, rooms, journals, archives, recall, reveal, op, args, team, dispatch, roomDispatch) {
   const teamStore = () => {
     if (team === undefined || team === null) throw new MemoryError('no-team', 'the team store is not available')
     return team
@@ -1847,13 +1747,7 @@ async function handleOp(ctx, store, rooms, journals, archives, recall, reveal, s
       if (agentId === '') throw new MemoryError('no-agent', 'this session is not bound to an agent')
       const readable = recall.sessions(agentId).some(item => item.sessionId === sessionId)
       if (!readable) throw new MemoryError('not-found', `session ${sessionId} is not readable by this agent`)
-      if (op === 'session.context') {
-        const ledger = recall.sessionLedger(sessionId)
-        const folds = sleep !== undefined && sleep !== null && typeof sleep.foldSummary === 'function'
-          ? sleep.foldSummary(sessionId)
-          : null
-        return { ...ledger, folds }
-      }
+      if (op === 'session.context') return recall.sessionLedger(sessionId)
       if (op === 'session.map') return recall.sessionMap(sessionId)
       return recall.sessionFind({ sessionId, query: args.query, limit: args.limit })
     }
@@ -1861,56 +1755,6 @@ async function handleOp(ctx, store, rooms, journals, archives, recall, reveal, s
       return runExclusive('memory.reindex', () => recall.reindex())
     case 'memory.index':
       return recall.state()
-    case 'sleep.probe': {
-      // Run the fold decision once and report the outcome: folding that keeps
-      // declining used to look identical to folding that never ran. Without a
-      // sessionId every live session is probed, so the caller does not have to
-      // hunt for an id first. A probe is manual, hence `force`: it is also the
-      // way out of the "replacements keep failing" quarantine.
-      if (sleep === undefined || sleep === null) throw new MemoryError('no-sleep', 'sleep is not attached')
-      if (inFlightOps.has('sleep.probe')) {
-        throw new MemoryError('busy', 'a sleep probe is already running; wait for it to finish')
-      }
-      inFlightOps.add('sleep.probe')
-      try {
-        const sessionId = optionalSessionId(args.sessionId)
-        if (sessionId !== '') {
-          const result = await sleep.maybeCompact({ id: sessionId, force: true })
-          return { result: result ?? null, recent: sleep.history(5) }
-        }
-        const live = []
-        try {
-          const sessions = ctx.get('sessions')
-          const listed = typeof sessions?.list === 'function' ? sessions.list() : []
-          for (const item of listed) {
-            const id = String(item?.id ?? '')
-            if (id !== '') live.push({ id, title: String(item?.title ?? '') })
-          }
-        } catch (error) {
-          throw new MemoryError('bad-request', `cannot list sessions: ${String(error?.message ?? error)}`)
-        }
-        const probes = []
-        for (const item of live) {
-          let result = null
-          try {
-            result = await sleep.maybeCompact({ id: item.id, force: true })
-          } catch (error) {
-            result = { attempted: false, error: String(error?.message ?? error).slice(0, 200) }
-          }
-          probes.push({
-            sessionId: item.id,
-            title: item.title,
-            attempted: result?.attempted === true,
-            why: result?.why ?? '',
-            ok: result?.ok ?? null,
-            error: result?.error === undefined ? '' : String(result.error).slice(0, 200),
-          })
-        }
-        return { probes, recent: sleep.history(10) }
-      } finally {
-        inFlightOps.delete('sleep.probe')
-      }
-    }
     case 'memory.model': {
       const action = typeof args.action === 'string' ? args.action : 'status'
       if (action === 'prepare') return runExclusive('memory.model.prepare', () => recall.prepare())
@@ -2211,8 +2055,6 @@ async function handleOp(ctx, store, rooms, journals, archives, recall, reveal, s
         transcripts: args.transcripts,
         sessionsRoot: args.sessionsRoot,
         transcriptExclude: args.transcriptExclude,
-        // early compaction ("sleep") — off unless the user turns it on
-        sleep: args.sleep,
       })
       return store.state()
     default:
@@ -2220,7 +2062,7 @@ async function handleOp(ctx, store, rooms, journals, archives, recall, reveal, s
   }
 }
 
-function registerApi(ctx, store, rooms, journals, archives, recall, reveal, sleep, team, dispatch, roomDispatch) {
+function registerApi(ctx, store, rooms, journals, archives, recall, reveal, team, dispatch, roomDispatch) {
   /**
    * Store state plus the capabilities this host build exposes to the panel.
    * `arm` gates the client's automatic switch, so it must be declared here as
@@ -2230,7 +2072,6 @@ function registerApi(ctx, store, rooms, journals, archives, recall, reveal, slee
     ...store.state(),
     // the panel prints these next to the "open" buttons
     pluginDir: PLUGIN_DIR,
-    sleep: sleep !== undefined && sleep !== null ? sleep.state() : null,
     capabilities: { sessions: true, bound: true, archive: true, arm: true, startPrompt: true },
   })
   // `webServer` is published after plugins load in the Web composition, so this
@@ -2253,7 +2094,7 @@ function registerApi(ctx, store, rooms, journals, archives, recall, reveal, slee
           const body = await readJson(req)
           const op = String(body?.op ?? '')
           const args = body?.args && typeof body.args === 'object' ? body.args : {}
-          const value = await handleOp(ctx, store, rooms, journals, archives, recall, reveal, sleep, op, args, team, dispatch, roomDispatch)
+          const value = await handleOp(ctx, store, rooms, journals, archives, recall, reveal, op, args, team, dispatch, roomDispatch)
           return json(res, 200, { ok: true, value, state: publicState() })
         }
         return json(res, 404, { error: { code: 'not-found', message: `no route ${method} ${route}` } })
